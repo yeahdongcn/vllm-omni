@@ -514,13 +514,121 @@ def _fused_moe_fp8_down_kernel(
     tl.store(c_ptrs, acc.to(compute_type), mask=token_mask[:, None] & (offs_cn[None, :] < N))
 
 
-def select_fp8_moe_block_m(num_routes: int, num_experts: int) -> int:
-    """Choose Triton route-alignment block_m to minimize sparse-expert padding on S5000."""
+@triton.jit
+def _fused_moe_fp8_gate_up_quant_kernel(
+    a_ptr,
+    a_scale_ptr,
+    w13_ptr,
+    w13_scale_ptr,
+    out_q_ptr,
+    out_s_ptr,
+    sorted_token_ids_ptr,
+    expert_ids_ptr,
+    num_tokens_post_padded_ptr,
+    half_N,
+    K,
+    EM,
+    num_valid_tokens,
+    stride_am,
+    stride_ak,
+    stride_asm,
+    stride_ask,
+    stride_we,
+    stride_wk,
+    stride_wn,
+    stride_wse,
+    stride_wsk,
+    stride_wsn,
+    stride_om,
+    stride_on,
+    stride_osm,
+    stride_osn,
+    group_k: tl.constexpr,
+    BLOCK_SIZE_M: tl.constexpr,
+    BLOCK_HALF_N: tl.constexpr,
+    BLOCK_SIZE_K: tl.constexpr,
+    GROUP_SIZE_M: tl.constexpr,
+    top_k: tl.constexpr,
+    even_Ks: tl.constexpr,
+    SWIGLU_ALPHA: tl.constexpr,
+    SWIGLU_LIMIT: tl.constexpr,
+):
+    """Fused W8A8 gate/up grouped GEMM + SwiGLU7 + in-register FP8 group-128 quant."""
+    pid = tl.program_id(axis=0)
+    num_pid_m = tl.cdiv(EM, BLOCK_SIZE_M)
+    num_pid_n = tl.cdiv(half_N, BLOCK_HALF_N)
+    num_pid_in_group = GROUP_SIZE_M * num_pid_n
+    group_id = pid // num_pid_in_group
+    first_pid_m = group_id * GROUP_SIZE_M
+    group_size_m = min(num_pid_m - first_pid_m, GROUP_SIZE_M)
+    pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m)
+    pid_n = (pid % num_pid_in_group) // group_size_m
 
+    num_tokens_post_padded = tl.load(num_tokens_post_padded_ptr)
+    if pid_m * BLOCK_SIZE_M >= num_tokens_post_padded:
+        return
+
+    offs_token_id = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M).to(tl.int64)
+    offs_token = tl.load(sorted_token_ids_ptr + offs_token_id).to(tl.int64)
+    token_mask = offs_token < num_valid_tokens
+    off_experts = tl.load(expert_ids_ptr + pid_m).to(tl.int64)
+    if off_experts == -1:
+        return
+
+    offs_hn = (pid_n * BLOCK_HALF_N + tl.arange(0, BLOCK_HALF_N).to(tl.int64)) % half_N
+    offs_k = tl.arange(0, BLOCK_SIZE_K).to(tl.int64)
+    a_rows = offs_token // top_k
+    a_ptrs = a_ptr + (a_rows[:, None] * stride_am + offs_k[None, :] * stride_ak)
+    wg_ptrs = w13_ptr + off_experts * stride_we + (offs_k[:, None] * stride_wk + offs_hn[None, :] * stride_wn)
+    wu_ptrs = w13_ptr + off_experts * stride_we + (offs_k[:, None] * stride_wk + (half_N + offs_hn[None, :]) * stride_wn)
+
+    n_block_idx = (pid_n * BLOCK_HALF_N) // FP8_BLOCK_SIZE
+    up_n_block_idx = (half_N + pid_n * BLOCK_HALF_N) // FP8_BLOCK_SIZE
+    wgs_base = w13_scale_ptr + off_experts * stride_wse + n_block_idx * stride_wsn
+    wus_base = w13_scale_ptr + off_experts * stride_wse + up_n_block_idx * stride_wsn
+
+    acc_gate = tl.zeros((BLOCK_SIZE_M, BLOCK_HALF_N), dtype=tl.float32)
+    acc_up = tl.zeros((BLOCK_SIZE_M, BLOCK_HALF_N), dtype=tl.float32)
+    for k in range(0, tl.cdiv(K, BLOCK_SIZE_K)):
+        if even_Ks:
+            a = tl.load(a_ptrs, mask=token_mask[:, None], other=0.0)
+            wg = tl.load(wg_ptrs)
+            wu = tl.load(wu_ptrs)
+        else:
+            k_mask = offs_k < K - k * BLOCK_SIZE_K
+            a = tl.load(a_ptrs, mask=token_mask[:, None] & k_mask[None, :], other=0.0)
+            wg = tl.load(wg_ptrs, mask=k_mask[:, None], other=0.0)
+            wu = tl.load(wu_ptrs, mask=k_mask[:, None], other=0.0)
+        ks = (k * BLOCK_SIZE_K) // group_k
+        a_s = tl.load(a_scale_ptr + a_rows * stride_asm + ks * stride_ask, mask=token_mask, other=0.0)
+        wg_s = tl.load(wgs_base + ks * stride_wsk)
+        wu_s = tl.load(wus_base + ks * stride_wsk)
+        acc_gate += tl.dot(a, wg) * (a_s[:, None] * wg_s)
+        acc_up += tl.dot(a, wu) * (a_s[:, None] * wu_s)
+        a_ptrs += BLOCK_SIZE_K * stride_ak
+        wg_ptrs += BLOCK_SIZE_K * stride_wk
+        wu_ptrs += BLOCK_SIZE_K * stride_wk
+
+    gate_c = tl.minimum(acc_gate, SWIGLU_LIMIT)
+    up_c = tl.minimum(tl.maximum(acc_up, -SWIGLU_LIMIT), SWIGLU_LIMIT)
+    act = gate_c * tl.sigmoid(SWIGLU_ALPHA * gate_c) * (up_c + 1.0)
+
+    amax = tl.maximum(tl.max(tl.abs(act), axis=1), 1e-10)
+    scale = amax / 448.0
+    q = tl.minimum(tl.maximum(act / scale[:, None], -448.0), 448.0).to(out_q_ptr.dtype.element_ty)
+
+    offs_cn = (pid_n * BLOCK_HALF_N + tl.arange(0, BLOCK_HALF_N)).to(tl.int64)
+    c_mask = token_mask[:, None] & (offs_cn[None, :] < half_N)
+    tl.store(out_q_ptr + stride_om * offs_token[:, None] + stride_on * offs_cn[None, :], q, mask=c_mask)
+    tl.store(out_s_ptr + stride_osm * offs_token + stride_osn * pid_n, scale, mask=token_mask)
+
+
+def select_fp8_moe_block_m(num_routes: int, num_experts: int) -> int:
+    """Choose Triton route-alignment block_m to stay within S5000 register budget."""
+
+    del num_routes, num_experts
     if current_omni_platform.is_musa():
-        avg_routes = num_routes / max(num_experts, 1)
-        if avg_routes <= 160.0:
-            return 64
+        return 64
     return 128
 
 
@@ -565,10 +673,20 @@ def fp8_triton_moe_forward(
     a1_fp8, a1_scale = per_token_group_quant_fp8_128(hidden)
 
     half_n = packed_w13.shape[1] // 2
-    intermediate = torch.empty((num_routes, half_n), device=x_heads.device, dtype=x_heads.dtype)
+    use_fused_epilogue_quant = (
+        current_omni_platform.is_musa()
+        and block_m == 64
+        and half_n >= FP8_BLOCK_SIZE
+        and half_n % FP8_BLOCK_SIZE == 0
+        and hidden_size % FP8_BLOCK_SIZE == 0
+    )
 
     if current_omni_platform.is_musa():
-        block_half_n = (128 if block_m >= 128 else 64) if half_n >= 64 else triton.next_power_of_2(half_n)
+        block_half_n = (
+            FP8_BLOCK_SIZE
+            if use_fused_epilogue_quant
+            else ((128 if block_m >= 128 else 64) if half_n >= 64 else triton.next_power_of_2(half_n))
+        )
         block_n_down = (
             (256 if (block_m >= 128 and hidden_size >= 256) else 128)
             if hidden_size >= 128
@@ -585,47 +703,91 @@ def fp8_triton_moe_forward(
     compute_type = tl.bfloat16 if x_heads.dtype == torch.bfloat16 else tl.float16
 
     grid_w13 = (triton.cdiv(sorted_ids.shape[0], block_m) * triton.cdiv(half_n, block_half_n),)
-    _fused_moe_fp8_gate_up_kernel[grid_w13](
-        a1_fp8,
-        a1_scale,
-        packed_w13,
-        packed_w13_scale,
-        intermediate,
-        sorted_ids,
-        expert_ids,
-        num_padded,
-        half_n,
-        hidden_size,
-        sorted_ids.shape[0],
-        num_routes,
-        a1_fp8.stride(0),
-        a1_fp8.stride(1),
-        a1_scale.stride(0),
-        a1_scale.stride(1),
-        packed_w13.stride(0),
-        packed_w13.stride(2),
-        packed_w13.stride(1),
-        packed_w13_scale.stride(0),
-        packed_w13_scale.stride(2),
-        packed_w13_scale.stride(1),
-        intermediate.stride(0),
-        intermediate.stride(1),
-        group_n=FP8_BLOCK_SIZE,
-        group_k=FP8_BLOCK_SIZE,
-        BLOCK_SIZE_M=block_m,
-        BLOCK_HALF_N=block_half_n,
-        BLOCK_SIZE_K=block_k,
-        GROUP_SIZE_M=16,
-        top_k=top_k,
-        compute_type=compute_type,
-        even_Ks=(hidden_size % block_k == 0),
-        SWIGLU_ALPHA=1.702,
-        SWIGLU_LIMIT=7.0,
-        num_warps=num_warps,
-        num_stages=num_stages,
-    )
-
-    a2_fp8, a2_scale = per_token_group_quant_fp8_128(intermediate)
+    if use_fused_epilogue_quant:
+        a2_fp8 = empty_fp8_like_shape((num_routes, half_n), device=x_heads.device)
+        a2_scale = torch.empty((num_routes, half_n // FP8_BLOCK_SIZE), device=x_heads.device, dtype=torch.float32)
+        _fused_moe_fp8_gate_up_quant_kernel[grid_w13](
+            a1_fp8,
+            a1_scale,
+            packed_w13,
+            packed_w13_scale,
+            a2_fp8,
+            a2_scale,
+            sorted_ids,
+            expert_ids,
+            num_padded,
+            half_n,
+            hidden_size,
+            sorted_ids.shape[0],
+            num_routes,
+            a1_fp8.stride(0),
+            a1_fp8.stride(1),
+            a1_scale.stride(0),
+            a1_scale.stride(1),
+            packed_w13.stride(0),
+            packed_w13.stride(2),
+            packed_w13.stride(1),
+            packed_w13_scale.stride(0),
+            packed_w13_scale.stride(2),
+            packed_w13_scale.stride(1),
+            a2_fp8.stride(0),
+            a2_fp8.stride(1),
+            a2_scale.stride(0),
+            a2_scale.stride(1),
+            group_k=FP8_BLOCK_SIZE,
+            BLOCK_SIZE_M=block_m,
+            BLOCK_HALF_N=block_half_n,
+            BLOCK_SIZE_K=block_k,
+            GROUP_SIZE_M=16,
+            top_k=top_k,
+            even_Ks=(hidden_size % block_k == 0),
+            SWIGLU_ALPHA=1.702,
+            SWIGLU_LIMIT=7.0,
+            num_warps=num_warps,
+            num_stages=num_stages,
+        )
+    else:
+        intermediate = torch.empty((num_routes, half_n), device=x_heads.device, dtype=x_heads.dtype)
+        _fused_moe_fp8_gate_up_kernel[grid_w13](
+            a1_fp8,
+            a1_scale,
+            packed_w13,
+            packed_w13_scale,
+            intermediate,
+            sorted_ids,
+            expert_ids,
+            num_padded,
+            half_n,
+            hidden_size,
+            sorted_ids.shape[0],
+            num_routes,
+            a1_fp8.stride(0),
+            a1_fp8.stride(1),
+            a1_scale.stride(0),
+            a1_scale.stride(1),
+            packed_w13.stride(0),
+            packed_w13.stride(2),
+            packed_w13.stride(1),
+            packed_w13_scale.stride(0),
+            packed_w13_scale.stride(2),
+            packed_w13_scale.stride(1),
+            intermediate.stride(0),
+            intermediate.stride(1),
+            group_n=FP8_BLOCK_SIZE,
+            group_k=FP8_BLOCK_SIZE,
+            BLOCK_SIZE_M=block_m,
+            BLOCK_HALF_N=block_half_n,
+            BLOCK_SIZE_K=block_k,
+            GROUP_SIZE_M=16,
+            top_k=top_k,
+            compute_type=compute_type,
+            even_Ks=(hidden_size % block_k == 0),
+            SWIGLU_ALPHA=1.702,
+            SWIGLU_LIMIT=7.0,
+            num_warps=num_warps,
+            num_stages=num_stages,
+        )
+        a2_fp8, a2_scale = per_token_group_quant_fp8_128(intermediate)
     route_output = torch.empty((num_tokens * num_heads, top_k, hidden_size), device=x_heads.device, dtype=x_heads.dtype)
     grid_w2 = (triton.cdiv(sorted_ids.shape[0], block_m) * triton.cdiv(hidden_size, block_n_down),)
     _fused_moe_fp8_down_kernel[grid_w2](
