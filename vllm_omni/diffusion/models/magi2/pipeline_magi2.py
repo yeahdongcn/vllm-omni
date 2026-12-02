@@ -64,6 +64,11 @@ from .configuration_magi2 import (
     MAGI2_GENERATION_CONFIG,
     MAGI2_PREVIEW_CONFIG,
 )
+from .magi_compile_integration import (
+    install_magi2_preload_cpu_guard,
+    maybe_compile_magi2_transformer,
+    resolve_magi2_compiler_settings,
+)
 from .parallel import get_magi2_replica_group, validate_magi2_expert_parallel
 from .preview_data_proxy import Magi2DataProxy
 from .sampler_magi2 import (
@@ -307,6 +312,12 @@ def _validate_native_topology(od_config: OmniDiffusionConfig) -> None:
     strategy = resolved_offload.strategy
     layerwise_offload = strategy is OffloadStrategy.LAYER_WISE
     distributed_offload = strategy is OffloadStrategy.DISTRIBUTED_LAYER_WISE
+    magi_settings = resolve_magi2_compiler_settings(od_config)
+    magi_cpu_offload = magi_settings.cpu_offload
+    if magi_cpu_offload and strategy is not OffloadStrategy.NONE:
+        raise ValueError("MAGI-2 MagiCompiler CPU offload cannot be combined with vLLM-Omni offload strategies")
+    if magi_cpu_offload and getattr(parallel, "use_hsdp", False):
+        raise ValueError("MAGI-2 MagiCompiler CPU offload cannot be combined with HSDP")
     if strategy is OffloadStrategy.MODEL_LEVEL:
         raise ValueError(
             "MAGI-2 already stages its auxiliary components from CPU, while "
@@ -359,7 +370,13 @@ def _validate_native_topology(od_config: OmniDiffusionConfig) -> None:
         )
     )
     supported_single_worker = layerwise_offload and configured_world_size == 1
-    if configured_world_size not in {4, 8} and not supported_single_worker and not allow_unsupported:
+    supported_magi_offload = magi_cpu_offload and configured_world_size in {1, 2, 4, 8}
+    if (
+        configured_world_size not in {4, 8}
+        and not supported_single_worker
+        and not supported_magi_offload
+        and not allow_unsupported
+    ):
         raise ValueError(
             "MAGI-2 Preview is qualified for one worker with ordinary layerwise "
             "offload, or four/eight workers; got "
@@ -582,6 +599,8 @@ class Magi2Pipeline(
         self._offload_aux_after_use = True
         self._transformer_is_layerwise_offloaded = offload_streams_blocks(od_config)
         self._transformer_is_hsdp = bool(getattr(od_config.parallel_config, "use_hsdp", False))
+        self._magi_compiler_settings = resolve_magi2_compiler_settings(od_config)
+        self._transformer_is_magi_offloaded = self._magi_compiler_settings.cpu_offload
         self._distributed_video_decode = int(od_config.parallel_config.vae_patch_parallel_size) > 1
 
         # Importing here keeps config-only model detection light.  The class is
@@ -604,6 +623,12 @@ class Magi2Pipeline(
             # lets the shared DLO backend shard views without a MAGI-specific
             # detach branch.
             self.transformer.requires_grad_(False)
+        elif self._transformer_is_magi_offloaded:
+            with torch.device("cpu"):
+                self.transformer = Magi2PreviewTransformer(MAGI2_PREVIEW_CONFIG)
+            self.transformer.pre_adapter.to(self.device_str)
+            self.transformer.post_adapter.to(self.device_str)
+            install_magi2_preload_cpu_guard(self.transformer)
         else:
             self.transformer = Magi2PreviewTransformer(MAGI2_PREVIEW_CONFIG)
         self.data_proxy = Magi2DataProxy()
@@ -717,11 +742,21 @@ class Magi2Pipeline(
 
         # The mHC connections chain bf16 ops that eager rounds after every op.
         # Emulating those casts keeps the compiled rounding boundaries equal.
-        self.transformer.compile_regions(
-            fullgraph=True,
-            dynamic=self.od_config.diffusion_compile_dynamic,
-            options={"emulate_precision_casts": True},
-        )
+        compile_kwargs = {
+            "fullgraph": True,
+            "dynamic": self.od_config.diffusion_compile_dynamic,
+            "options": {"emulate_precision_casts": True},
+        }
+        settings = resolve_magi2_compiler_settings(self.od_config)
+        if settings.backend != "torch" or settings.cpu_offload:
+            maybe_compile_magi2_transformer(
+                self.transformer,
+                settings=settings,
+                target_device=getattr(self, "device_str", None),
+                **compile_kwargs,
+            )
+            return
+        self.transformer.compile_regions(**compile_kwargs)
 
     def load_weights(
         self,
@@ -763,6 +798,7 @@ class Magi2Pipeline(
             self._is_output_rank
             and not self._transformer_is_layerwise_offloaded
             and not getattr(self, "_transformer_is_hsdp", False)
+            and not getattr(self, "_transformer_is_magi_offloaded", False)
             and self._text_encoder_tp == 1
         )
         if stage_transformer:
