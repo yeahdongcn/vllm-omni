@@ -721,6 +721,29 @@ def maybe_compile_magi2_transformer(
         _compile_magi2_cpu_offload(transformer, resolved, target_device=target_device)
         return True
 
+    whole_block_mode = _parse_bool(
+        os.environ.get("MAGI2_MAGI_WHOLE_BLOCK"),
+        default=(resolved.cudagraph_mode == "PIECEWISE"),
+        name="MAGI2_MAGI_WHOLE_BLOCK",
+    )
+    if whole_block_mode:
+        logger.info(
+            "Compiling MAGI-2 Preview whole-block piecewise graph with MagiCompiler (cudagraph_mode=%s, aot=%s).",
+            resolved.cudagraph_mode,
+            resolved.aot,
+        )
+        _disable_triton_sinkhorn_if_cpu_only(transformer.block.layers)
+        _wrap_pre_adapter_region(transformer.pre_adapter, resolved)
+        _wrap_post_adapter_region(transformer.post_adapter, resolved)
+        for layer in transformer.block.layers:
+            install_layer_boundary_ops(layer)
+        whole_block = _build_offloaded_layer_slice(
+            list(transformer.block.layers), resolved, permute_io=True, enable_cpu_offload=False
+        )
+        object.__setattr__(transformer.block, "_magi2_whole_block", whole_block)
+        transformer.block.forward = whole_block.forward  # type: ignore[method-assign]
+        return True
+
     logger.info(
         "Compiling MAGI-2 Preview regions with MagiCompiler (cudagraph_mode=%s, aot=%s).",
         resolved.cudagraph_mode,
