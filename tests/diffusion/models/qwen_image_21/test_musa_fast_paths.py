@@ -308,6 +308,26 @@ def test_musa_vae_norm_declines_off_the_musa_platform(monkeypatch):
     assert vae_rms_norm_musa.rms_norm_fastpath_musa(norm, x) is None
 
 
+@pytest.mark.cpu
+@torch.no_grad()
+def test_musa_norm_decides_before_the_shared_kernel_path(monkeypatch):
+    """The shared epilogue must not shadow the MUSA helper once MUSA joins KERNEL_DEVICE_TYPES.
+
+    MUSA's ``linalg.vector_norm`` reduces in another order, so only the MUSA helper is bitwise
+    equal to the reference forward there.
+    """
+    device = Mock(spec=torch.device, type="musa")
+    norm = vae.QwenImage21RMS_norm(8, images=False).to(torch.bfloat16)
+    x = _on_musa(torch.empty(1, 8, 1, 4, 4, dtype=torch.bfloat16), device)
+    output = object()
+    shared = Mock()
+    monkeypatch.setattr(vae, "rms_norm_fastpath_musa", Mock(return_value=output))
+    monkeypatch.setattr(vae, "rms_norm_fastpath", shared)
+    monkeypatch.setattr(vae, "kernels_allowed", lambda tensor: True)
+    assert norm.forward(x) is output
+    shared.assert_not_called()
+
+
 @hardware_test(res={"musa": "S5000"}, num_cards=1)
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("channels_last", [False, True])
@@ -337,3 +357,81 @@ def test_musa_vae_norm_matches_the_native_norm(monkeypatch, channels_last, dtype
     rows = x.contiguous().view(1, 96, -1)
     denom = rows.float().norm(p=2, dim=1, keepdim=True)
     assert launch(rows, denom, norm.gamma.reshape(-1), norm.scale, silu=True) is None
+
+
+def _tiny_qwen_image_21() -> nn.Module:
+    """The smallest VAE that still has this family's registered decoder shape."""
+    return vae.AutoencoderKLQwenImage21(
+        base_dim=8,
+        decoder_base_dim=12,
+        z_dim=4,
+        dim_mult=[1, 2, 2],
+        num_res_blocks=1,
+        temperal_downsample=[False, False],
+        is_residual=True,
+        in_channels=4,
+        out_channels=4,
+        latents_mean=[0.0] * 4,
+        latents_std=[1.0] * 4,
+        scale_factor_spatial=None,
+        scale_factor_temporal=None,
+    )
+
+
+@hardware_test(res={"musa": "S5000"}, num_cards=1)
+@torch.no_grad()
+def test_musa_install_binds_the_decoder_and_pins_its_reduction_and_dtypes():
+    """What the installer decides for a VAE whose parameters really are on MUSA.
+
+    The install suite is CPU-marked, so nothing there reaches `_install_bindings` with a MUSA
+    parameter device: the reduction probe and the fp32 decline are both keyed on it. This is
+    the lane that covers them. `qwen_image_21` sets `rms_norm_upcasts=False`, so only the MUSA
+    arm turns the probe on.
+    """
+    _require_musa()
+    from vllm_omni.diffusion.distributed.autoencoders.wan_vae_fastpath import (
+        forwards as fastpath_forwards,
+    )
+    from vllm_omni.diffusion.distributed.autoencoders.wan_vae_fastpath import (
+        install as installer,
+    )
+
+    torch.manual_seed(0)
+    model = _tiny_qwen_image_21().eval().to("musa", torch.bfloat16)
+    report = installer.install_wan_vae_fastpath(model, level="lossless")
+    assert report.installed, report
+
+    configs = [
+        getattr(module, fastpath_forwards.CFG_ATTR)
+        for module in model.decoder.modules()
+        if hasattr(module, fastpath_forwards.CFG_ATTR)
+    ]
+    assert configs
+    assert all(cfg.probe_norm_reduction for cfg in configs)
+    assert all(cfg.declined_norm_dtypes == frozenset({torch.float32}) for cfg in configs)
+
+
+@hardware_test(res={"musa": "S5000"}, num_cards=1)
+@torch.no_grad()
+def test_musa_install_declines_the_encoder_and_a_distributed_decode():
+    """The two components that have no MUSA measurement, through the public installers.
+
+    Tile-parallel decode is multi-GPU without being a spatial shard, and the registry sets the
+    parallel mode before it installs the fast paths, so the installer can see it.
+    """
+    _require_musa()
+    from vllm_omni.diffusion.distributed.autoencoders.wan_vae_fastpath import (
+        install as installer,
+    )
+
+    torch.manual_seed(0)
+    encoder_side = _tiny_qwen_image_21().eval().to("musa", torch.bfloat16)
+    encoder_report = installer.install_wan_vae_encoder_fastpath(encoder_side, level="lossless")
+    assert not encoder_report.installed
+    assert "MUSA is validated for the decoder only" in (encoder_report.reason or "")
+
+    distributed = _tiny_qwen_image_21().eval().to("musa", torch.bfloat16)
+    distributed.is_distributed_enabled = lambda: True
+    decode_report = installer.install_wan_vae_fastpath(distributed, level="lossless")
+    assert not decode_report.installed
+    assert "MUSA is validated for single-GPU decode only" in (decode_report.reason or "")

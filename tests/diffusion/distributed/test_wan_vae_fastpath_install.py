@@ -4,14 +4,17 @@
 
 from __future__ import annotations
 
+import dataclasses
 import importlib
 from collections.abc import Callable
 from functools import wraps
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
 from diffusers.models.autoencoders import AutoencoderKLWan
+from diffusers.models.autoencoders.autoencoder_kl_wan import WanRMS_norm
 from torch import nn
 
 from tests.diffusion.distributed.wan_vae_fastpath_helpers import (  # noqa: F401
@@ -32,6 +35,7 @@ from vllm_omni.diffusion.distributed.autoencoders.wan_vae_fastpath import (
     is_installed,
     uninstall_wan_vae_fastpath,
 )
+from vllm_omni.diffusion.distributed.autoencoders.wan_vae_fastpath import families as fam
 from vllm_omni.diffusion.distributed.autoencoders.wan_vae_fastpath import forwards as fastpath_forwards
 
 pytestmark = [
@@ -724,6 +728,113 @@ class _StubPipeline(nn.Module):
         self.vae = vae
 
 
+@pytest.mark.parametrize(
+    ("device_type", "encoder", "spatial_shard", "distributed", "conv_kind", "installs"),
+    [
+        ("musa", False, False, False, "conv2d_single_frame", True),
+        ("musa", True, False, False, "conv2d_single_frame", False),
+        ("musa", False, True, False, "conv2d_single_frame", False),
+        ("musa", False, False, True, "conv2d_single_frame", False),
+        ("musa", False, False, False, "conv3d", False),
+        ("cpu", False, False, False, "conv3d", True),
+        ("cuda", True, True, True, "conv3d", True),
+        ("xpu", True, False, True, "conv3d", True),
+    ],
+)
+def test_musa_admits_only_the_component_measured_there(
+    device_type: str, encoder: bool, spatial_shard: bool, distributed: bool, conv_kind: str, installs: bool
+) -> None:
+    """MUSA is an allow-list of one cell; every other device is unaffected.
+
+    Admission by omission is what left `_may_defer_conv_bias` reasoning about cuDNN and oneDNN
+    on a muDNN device, so the encoder, any multi-GPU decode and the Conv3d families decline
+    until each is measured. Tile-parallel decode is the multi-GPU case that is not a spatial
+    shard, which is why `distributed` is its own dimension here. The parameter device decides,
+    so an installer called directly on host tensors behaves the same whatever platform the test
+    host has.
+    """
+    installer = importlib.import_module(install_wan_vae_fastpath.__module__)
+    family = dataclasses.replace(fam.WAN, name="probe", causal_conv_kind=conv_kind)
+    reason = installer._musa_unsupported_reason(
+        Mock(spec=torch.device, type=device_type),
+        family,
+        encoder=encoder,
+        spatial_shard=spatial_shard,
+        distributed=distributed,
+    )
+    assert (reason is None) is installs
+    if not installs:
+        assert "MUSA" in reason
+
+
+def test_the_shared_kernel_device_set_admits_musa() -> None:
+    """The one line that makes every fused kernel and the shared epilogue reachable on MUSA."""
+    from vllm_omni.diffusion.layers import vae_norm_epilogue
+
+    assert "musa" in vae_norm_epilogue.KERNEL_DEVICE_TYPES
+    assert {"cuda", "xpu"} <= vae_norm_epilogue.KERNEL_DEVICE_TYPES
+
+
+def test_supported_admits_musa(mocker) -> None:
+    """`supported()` is the only thing that lets a MUSA engine reach these installers at all."""
+    from vllm_omni.diffusion.distributed.autoencoders.wan_vae_fastpath.entry import WAN_FAMILY_FAST_PATH
+    from vllm_omni.diffusion.vae_fast_path import VaeFastPathContext
+
+    platform = mocker.Mock()
+    platform.is_cuda.return_value = False
+    platform.is_xpu.return_value = False
+    platform.is_musa.return_value = True
+    assert WAN_FAMILY_FAST_PATH.supported(VaeFastPathContext(platform=platform))
+
+    platform.is_musa.return_value = False
+    assert not WAN_FAMILY_FAST_PATH.supported(VaeFastPathContext(platform=platform))
+
+
+def test_musa_declines_a_host_resident_vae_through_the_registry_hook(mocker, caplog) -> None:
+    """A deferred HSDP load leaves the parameters on the host when the engine installs.
+
+    The installers cannot see that, because they read the parameter device; the entry can,
+    because it has the platform. Removing that check installs every component this VAE has.
+    The reason has to reach the log, as every other decline in this fast path does, or such a
+    user sees a silent no-op.
+    """
+    _, vae = _build_pair(TINY_RESIDUAL, torch.float32)
+    platform = mocker.Mock()
+    platform.is_cuda.return_value = False
+    platform.is_xpu.return_value = False
+    platform.is_musa.return_value = True
+    mocker.patch.object(registry_module, "current_omni_platform", platform)
+
+    with caplog.at_level("INFO"):
+        registry_module._apply_vae_fast_paths_if_enabled(_StubPipeline(vae), SimpleNamespace(vae_fast_path="lossless"))
+
+    assert not is_installed(vae)
+    assert not is_encoder_installed(vae)
+    assert "device-resident parameters only, not cpu" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("dtype", "declines"), [(torch.float32, True), (torch.bfloat16, False), (torch.float16, False)]
+)
+def test_musa_declines_fp32_norms_per_call(dtype: torch.dtype, declines: bool) -> None:
+    """fp32 is excluded per call, because the shared norm does not reduce it bitwise on MUSA.
+
+    Decoding the real VAE at fp32 with this set emptied changes the pixel hash, while with it
+    the hash is the reference's, so the decline is what keeps `lossless` bitwise there.
+    """
+    installer = importlib.import_module(install_wan_vae_fastpath.__module__)
+    assert installer.MUSA_DECLINED_NORM_DTYPES == frozenset({torch.float32})
+
+    norm = WanRMS_norm(8, images=True).to(dtype)
+    cfg = fastpath_forwards.FastPathConfig(declined_norm_dtypes=installer.MUSA_DECLINED_NORM_DTYPES)
+    setattr(norm, fastpath_forwards.CFG_ATTR, cfg)
+    x = torch.randn(1, 8, 4, 4).to(dtype)
+
+    with torch.no_grad():
+        out = fastpath_forwards.rms_norm_fastpath(norm, x)
+    assert (out is None) is declines
+
+
 @pytest.mark.parametrize("device_type", ["cuda", "xpu"])
 @pytest.mark.parametrize(("level", "expected"), [("lossless", True), ("channels_last", True), ("off", False)])
 def test_registry_hook_installs_on_supported_platform(mocker, device_type: str, level: str, expected: bool) -> None:
@@ -731,6 +842,7 @@ def test_registry_hook_installs_on_supported_platform(mocker, device_type: str, 
     platform = mocker.Mock()
     platform.is_cuda.return_value = device_type == "cuda"
     platform.is_xpu.return_value = device_type == "xpu"
+    platform.is_musa.return_value = device_type == "musa"
     mocker.patch.object(registry_module, "current_omni_platform", platform)
 
     registry_module._apply_vae_fast_paths_if_enabled(_StubPipeline(vae), SimpleNamespace(vae_fast_path=level))
@@ -752,7 +864,9 @@ def test_single_gpu_spatial_fallback_preserves_fastpath(mocker, level, parallel_
     # Also cover a multi-rank request whose actual process group has one rank.
     mocker.patch("torch.distributed.is_initialized", return_value=True)
     mocker.patch("torch.distributed.get_world_size", return_value=1)
-    mocker.patch.object(registry_module, "current_omni_platform").is_cuda.return_value = True
+    platform = mocker.patch.object(registry_module, "current_omni_platform")
+    platform.is_cuda.return_value = True
+    platform.is_musa.return_value = False
     config = SimpleNamespace() if level is None else SimpleNamespace(vae_fast_path=level)
     registry_module._apply_vae_fast_paths_if_enabled(_StubPipeline(vae), config)
     selected = "lossless" if level is None else level
@@ -781,6 +895,7 @@ def test_registry_hook_skips_unsupported_platform_and_non_wan_vaes(mocker) -> No
     platform = mocker.Mock()
     platform.is_cuda.return_value = False
     platform.is_xpu.return_value = False
+    platform.is_musa.return_value = False
     mocker.patch.object(registry_module, "current_omni_platform", platform)
     registry_module._apply_vae_fast_paths_if_enabled(_StubPipeline(vae), SimpleNamespace(vae_fast_path="lossless"))
     assert not is_installed(vae)
@@ -799,6 +914,7 @@ def test_registry_encoder_decoder_settings_are_independent(mocker, decode_level,
     vae = AutoencoderKLWan(**CONFIG).eval()
     platform = mocker.Mock()
     platform.is_cuda.return_value = True
+    platform.is_musa.return_value = False
     mocker.patch.object(registry_module, "current_omni_platform", platform)
     registry_module._apply_vae_fast_paths_if_enabled(
         _StubPipeline(vae), SimpleNamespace(vae_fast_path=decode_level, vae_encode_fast_path=encode_level)
@@ -815,6 +931,7 @@ def test_registry_component_failure_does_not_disable_other_component(mocker, fai
     vae = AutoencoderKLWan(**CONFIG).eval()
     platform = mocker.Mock()
     platform.is_cuda.return_value = True
+    platform.is_musa.return_value = False
     mocker.patch.object(registry_module, "current_omni_platform", platform)
     install_name = "install_wan_vae_encoder_fastpath" if failed_component == "encoder" else "install_wan_vae_fastpath"
     mocker.patch.object(wan_vae_fastpath, install_name, side_effect=RuntimeError("injected failure"))
