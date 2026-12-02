@@ -1,0 +1,778 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
+"""W8A8 FP8 E4M3 block-128 quantization support for MAGI-2 Preview.
+
+Supports offline-quantized checkpoints containing ``float8_e4m3fn`` weights and
+``float32`` ``*_scale_inv`` block scales (tile ``[128, 128]``), executing:
+* ``Magi2GroupedLinear`` via ``magi2::fp8_block128_linear`` (MUSA DeepGEMM
+  ``fp8_gemm_nt`` + ``per_token_group_quant_8bit_vec``; graph/compile-safe);
+* ``Magi2MultiHeadMoE`` via Triton split-gate/up W8A8 block-128 grouped GEMMs
+  with fused FP32 SwiGLU7 (or optional DeepGEMM ``m_grouped_fp8_gemm_nt_contiguous``).
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import torch
+import torch.nn.functional as F
+from vllm.triton_utils import HAS_TRITON, tl, triton
+
+from vllm_omni.platforms import current_omni_platform
+
+try:
+    from magi_compiler.api import magi_register_custom_op as _magi_register_custom_op
+except Exception:
+
+    def _magi_register_custom_op(*_args: Any, **_kwargs: Any):  # type: ignore[misc]
+        def _decorator(fn: Any) -> Any:
+            return fn
+
+        return _decorator
+
+
+FP8_BLOCK_SIZE = 128
+FP8_E4M3_MAX = 448.0
+
+
+@dataclass(frozen=True)
+class Magi2Fp8Block128Config:
+    """Resolved W8A8 FP8 block-128 runtime configuration for MAGI-2 Preview."""
+
+    enabled: bool = False
+    block_size: int = FP8_BLOCK_SIZE
+    quantize_moe: bool = True
+    # Checkpoint stores FP8 GroupedLinear weights; runtime can keep FP8 (default)
+    # or dequantize GroupedLinear to BF16 at load time via MAGI2_FP8_GROUPED_LINEAR=0.
+    checkpoint_has_fp8_grouped_linear: bool = True
+    runtime_fp8_grouped_linear: bool = True
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() not in {"0", "false", "no", "off", ""}
+
+
+def resolve_magi2_fp8_config(
+    checkpoint_root: str | Path | None,
+    od_config: Any | None = None,
+) -> Magi2Fp8Block128Config:
+    """Detect and validate MAGI-2 FP8 block-128 configuration from disk and CLI."""
+
+    requested_quant = None
+    if od_config is not None:
+        qcfg = getattr(od_config, "quantization_config", None)
+        if qcfg is not None:
+            get_name = getattr(qcfg, "get_name", None)
+            requested_quant = get_name() if callable(get_name) else str(qcfg)
+        elif getattr(od_config, "quantization", None) is not None:
+            requested_quant = str(od_config.quantization)
+
+    if requested_quant is not None and requested_quant not in ("fp8", "fp8_block128"):
+        raise ValueError(
+            f"MAGI-2 Preview only supports W8A8 'fp8' (block-128) quantization; got {requested_quant!r}."
+        )
+
+    disk_cfg: dict[str, Any] | None = None
+    if checkpoint_root is not None:
+        qpath = Path(checkpoint_root) / "preview" / "quantization_config.json"
+        if qpath.is_file():
+            with open(qpath, encoding="utf-8") as fp:
+                disk_cfg = json.load(fp)
+        else:
+            idx_path = Path(checkpoint_root) / "preview" / "model.safetensors.index.json"
+            if idx_path.is_file():
+                with open(idx_path, encoding="utf-8") as fp:
+                    meta = json.load(fp).get("metadata") or {}
+                raw_qcfg = meta.get("quantization_config")
+                if isinstance(raw_qcfg, str):
+                    disk_cfg = json.loads(raw_qcfg)
+                elif isinstance(raw_qcfg, dict):
+                    disk_cfg = raw_qcfg
+
+    if disk_cfg is None:
+        if requested_quant is not None:
+            raise ValueError(
+                "MAGI-2 '--quantization fp8' requires a pre-quantized FP8 block-128 checkpoint "
+                "(missing preview/quantization_config.json)."
+            )
+        return Magi2Fp8Block128Config(enabled=False)
+
+    quant_method = disk_cfg.get("quant_method")
+    fmt = disk_cfg.get("fmt", "e4m3")
+    block_size = disk_cfg.get("weight_block_size")
+    if quant_method != "fp8" or fmt != "e4m3" or list(block_size or []) != [FP8_BLOCK_SIZE, FP8_BLOCK_SIZE]:
+        raise ValueError(
+            f"Unsupported MAGI-2 preview/quantization_config.json: expected quant_method='fp8', "
+            f"fmt='e4m3', weight_block_size=[128, 128]; got {disk_cfg!r}."
+        )
+
+    ckpt_moe = bool(disk_cfg.get("quantized_moe", True))
+    ckpt_linear = bool(disk_cfg.get("quantized_grouped_linear", True))
+    runtime_linear = ckpt_linear and _env_bool("MAGI2_FP8_GROUPED_LINEAR", True)
+    return Magi2Fp8Block128Config(
+        enabled=True,
+        block_size=FP8_BLOCK_SIZE,
+        quantize_moe=ckpt_moe,
+        checkpoint_has_fp8_grouped_linear=ckpt_linear,
+        runtime_fp8_grouped_linear=runtime_linear,
+    )
+
+
+def empty_fp8_like_shape(
+    shape: tuple[int, ...],
+    *,
+    device: torch.device | str | None = None,
+    zero: bool = False,
+) -> torch.Tensor:
+    """Allocate an FP8 E4M3 tensor safely on MUSA (avoiding muDNN FP8 fill)."""
+
+    if device is not None and str(device) == "meta":
+        return torch.empty(shape, dtype=torch.float8_e4m3fn, device="meta")
+    buf = torch.zeros(shape, dtype=torch.uint8, device=device) if zero else torch.empty(shape, dtype=torch.uint8, device=device)
+    return buf.view(torch.float8_e4m3fn)
+
+
+def copy_fp8_bytes_(dst: torch.Tensor, src: torch.Tensor) -> torch.Tensor:
+    """Copy FP8 E4M3 tensors byte-for-byte via uint8 views (strided-safe on MUSA)."""
+
+    dst.view(torch.uint8).copy_(src.view(torch.uint8))
+    return dst
+
+
+def dequantize_fp8_block128(
+    weight_fp8: torch.Tensor,
+    scale_inv: torch.Tensor,
+    out_dtype: torch.dtype = torch.bfloat16,
+    block_size: int = FP8_BLOCK_SIZE,
+) -> torch.Tensor:
+    """Dequantize a 2D ``[R, C]`` or 3D ``[E, R, C]`` FP8 block-128 weight tensor."""
+
+    if weight_fp8.ndim not in (2, 3):
+        raise ValueError(f"Expected 2D or 3D FP8 weight, got shape {tuple(weight_fp8.shape)}")
+    rows, cols = weight_fp8.shape[-2], weight_fp8.shape[-1]
+    if rows % block_size or cols % block_size:
+        raise ValueError(
+            f"FP8 block-{block_size} weight dimensions {tuple(weight_fp8.shape)} must be multiples of {block_size}"
+        )
+    expected_scale = (*weight_fp8.shape[:-2], rows // block_size, cols // block_size)
+    if tuple(scale_inv.shape) != expected_scale:
+        raise ValueError(f"FP8 scale_inv shape {tuple(scale_inv.shape)} != expected {expected_scale}")
+
+    w_f32 = weight_fp8.to(torch.float32).reshape(
+        *weight_fp8.shape[:-2],
+        rows // block_size,
+        block_size,
+        cols // block_size,
+        block_size,
+    )
+    deq = w_f32 * scale_inv.to(device=w_f32.device, dtype=torch.float32).unsqueeze(-1).unsqueeze(-3)
+    return deq.reshape_as(weight_fp8).to(out_dtype)
+
+
+def quantize_activation_per_token_group128_torch(
+    x_2d: torch.Tensor,
+    group_size: int = FP8_BLOCK_SIZE,
+    eps: float = 1e-10,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Portable FP32 reference for dynamic per-token-group-128 FP8 E4M3 quantization."""
+
+    if x_2d.ndim != 2 or x_2d.shape[1] % group_size != 0:
+        raise ValueError(f"Expected 2D input with K divisible by {group_size}, got {tuple(x_2d.shape)}")
+    m, k = x_2d.shape
+    if m == 0:
+        return (
+            empty_fp8_like_shape((0, k), device=x_2d.device),
+            torch.empty((0, k // group_size), dtype=torch.float32, device=x_2d.device),
+        )
+    grouped = x_2d.to(torch.float32).view(m, k // group_size, group_size)
+    amax = grouped.abs().amax(dim=-1).clamp(min=eps)
+    scale = (amax / FP8_E4M3_MAX).contiguous()
+    q = (grouped / scale.unsqueeze(-1)).clamp(-FP8_E4M3_MAX, FP8_E4M3_MAX).to(torch.float8_e4m3fn)
+    return q.reshape(m, k).contiguous(), scale
+
+
+def per_token_group_quant_fp8_128(
+    x_2d: torch.Tensor,
+    eps: float = 1e-10,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize 2D activations into FP8 E4M3 + contiguous FP32 ``[M, K//128]`` scales."""
+
+    if x_2d.shape[0] == 0:
+        return (
+            empty_fp8_like_shape(tuple(x_2d.shape), device=x_2d.device),
+            torch.empty((0, x_2d.shape[1] // FP8_BLOCK_SIZE), dtype=torch.float32, device=x_2d.device),
+        )
+    if current_omni_platform.is_musa() and x_2d.device.type == "musa":
+        from vllm_musa.model_executor.layers.quantization.utils.fp8_utils import (
+            per_token_group_quant_fp8 as _musa_per_token_group_quant_fp8,
+        )
+
+        x_contig = x_2d if x_2d.is_contiguous() else x_2d.contiguous()
+        if x_contig.dtype not in (torch.bfloat16, torch.float16):
+            x_contig = x_contig.to(torch.bfloat16)
+        return _musa_per_token_group_quant_fp8(
+            x_contig,
+            group_size=FP8_BLOCK_SIZE,
+            eps=eps,
+            column_major_scales=False,
+            use_ue8m0=False,
+        )
+    return quantize_activation_per_token_group128_torch(x_2d, group_size=FP8_BLOCK_SIZE, eps=eps)
+
+
+@torch.library.custom_op("magi2::fp8_block128_linear", mutates_args=())
+@_magi_register_custom_op(is_compute_sensitive=True)
+def _fp8_block128_linear_op(
+    x_2d: torch.Tensor,
+    weight_fp8: torch.Tensor,
+    weight_scale_inv: torch.Tensor,
+) -> torch.Tensor:
+    m, k = x_2d.shape
+    n = weight_fp8.shape[0]
+    out_dtype = x_2d.dtype if x_2d.dtype in (torch.bfloat16, torch.float16, torch.float32) else torch.bfloat16
+    if m == 0:
+        return torch.empty((0, n), dtype=out_dtype, device=x_2d.device)
+
+    if current_omni_platform.is_musa() and x_2d.device.type == "musa":
+        x_bf16 = x_2d if x_2d.dtype == torch.bfloat16 else x_2d.to(torch.bfloat16)
+        if not x_bf16.is_contiguous():
+            x_bf16 = x_bf16.contiguous()
+        w_contig = weight_fp8 if weight_fp8.is_contiguous() else weight_fp8.contiguous()
+        ws_contig = weight_scale_inv if weight_scale_inv.is_contiguous() else weight_scale_inv.contiguous()
+        if hasattr(torch.ops, "vllm") and hasattr(torch.ops.vllm, "musa_deepgemm_fp8_op"):
+            out = torch.ops.vllm.musa_deepgemm_fp8_op(
+                x_bf16,
+                w_contig,
+                ws_contig,
+                FP8_BLOCK_SIZE,
+                False,
+            )
+            return out if out.dtype == out_dtype else out.to(out_dtype)
+
+        import deep_gemm
+
+        x_q, x_s = per_token_group_quant_fp8_128(x_bf16)
+        out = torch.empty((m, n), dtype=torch.bfloat16, device=x_2d.device)
+        deep_gemm.fp8_gemm_nt((x_q, x_s), (w_contig, ws_contig), out, disable_ue8m0_cast=True)
+        return out if out.dtype == out_dtype else out.to(out_dtype)
+
+    # Portable W8A8 dynamic-128 reference for CPU / non-MUSA tests.
+    x_q, x_s = quantize_activation_per_token_group128_torch(x_2d, group_size=FP8_BLOCK_SIZE)
+    x_deq = (
+        x_q.to(torch.float32)
+        .view(m, k // FP8_BLOCK_SIZE, FP8_BLOCK_SIZE)
+        .mul(x_s.unsqueeze(-1))
+        .reshape(m, k)
+    )
+    w_deq = dequantize_fp8_block128(weight_fp8, weight_scale_inv, out_dtype=torch.float32)
+    return F.linear(x_deq, w_deq).to(out_dtype)
+
+
+@_fp8_block128_linear_op.register_fake
+def _fp8_block128_linear_op_fake(
+    x_2d: torch.Tensor,
+    weight_fp8: torch.Tensor,
+    weight_scale_inv: torch.Tensor,
+) -> torch.Tensor:
+    del weight_scale_inv
+    out_dtype = x_2d.dtype if x_2d.dtype in (torch.bfloat16, torch.float16, torch.float32) else torch.bfloat16
+    return x_2d.new_empty((x_2d.shape[0], weight_fp8.shape[0]), dtype=out_dtype)
+
+
+def fp8_block128_linear(
+    tensor: torch.Tensor,
+    weight_fp8: torch.Tensor,
+    weight_scale_inv: torch.Tensor,
+    bias: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Apply W8A8 FP8 block-128 linear projection preserving leading batch/token dims."""
+
+    orig_shape = tensor.shape
+    x_2d = tensor.reshape(-1, orig_shape[-1])
+    out = _fp8_block128_linear_op(x_2d, weight_fp8, weight_scale_inv)
+    if bias is not None:
+        out = out + bias.to(dtype=out.dtype)
+    return out.reshape(*orig_shape[:-1], weight_fp8.shape[0])
+
+
+@triton.jit
+def _fused_moe_fp8_gate_up_kernel(
+    a_ptr,
+    a_scale_ptr,
+    b_ptr,
+    b_scale_ptr,
+    c_ptr,
+    sorted_token_ids_ptr,
+    expert_ids_ptr,
+    num_tokens_post_padded_ptr,
+    half_N,
+    K,
+    EM,
+    num_valid_tokens,
+    stride_am,
+    stride_ak,
+    stride_asm,
+    stride_ask,
+    stride_be,
+    stride_bk,
+    stride_bn,
+    stride_bse,
+    stride_bsk,
+    stride_bsn,
+    stride_cm,
+    stride_cn,
+    group_n: tl.constexpr,
+    group_k: tl.constexpr,
+    BLOCK_SIZE_M: tl.constexpr,
+    BLOCK_HALF_N: tl.constexpr,
+    BLOCK_SIZE_K: tl.constexpr,
+    GROUP_SIZE_M: tl.constexpr,
+    top_k: tl.constexpr,
+    compute_type: tl.constexpr,
+    even_Ks: tl.constexpr,
+    SWIGLU_ALPHA: tl.constexpr,
+    SWIGLU_LIMIT: tl.constexpr,
+):
+    """W8A8 FP8 block-128 grouped gate+up GEMM with fused FP32 SwiGLU7 epilogue.
+
+    ``b_ptr`` holds ``[E, 2 * half_N, K]`` where ``[0:half_N]`` is ``W_gate^T``
+    and ``[half_N:2*half_N]`` is ``W_up^T``; ``b_scale_ptr`` holds matching
+    ``[E, 2 * (half_N // group_n), K // group_k]`` FP32 block scales.
+    """
+
+    pid = tl.program_id(axis=0)
+    num_pid_m = tl.cdiv(EM, BLOCK_SIZE_M)
+    num_pid_n = tl.cdiv(half_N, BLOCK_HALF_N)
+    num_pid_in_group = GROUP_SIZE_M * num_pid_n
+    group_id = pid // num_pid_in_group
+    first_pid_m = group_id * GROUP_SIZE_M
+    group_size_m = min(num_pid_m - first_pid_m, GROUP_SIZE_M)
+    pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m)
+    pid_n = (pid % num_pid_in_group) // group_size_m
+
+    num_tokens_post_padded = tl.load(num_tokens_post_padded_ptr)
+    if pid_m * BLOCK_SIZE_M >= num_tokens_post_padded:
+        return
+    offs_token_id = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M).to(tl.int64)
+    offs_token = tl.load(sorted_token_ids_ptr + offs_token_id).to(tl.int64)
+    token_mask = offs_token < num_valid_tokens
+    off_experts = tl.load(expert_ids_ptr + pid_m).to(tl.int64)
+    if off_experts == -1:
+        return
+
+    offs_n = (pid_n * BLOCK_HALF_N + tl.arange(0, BLOCK_HALF_N).to(tl.int64)) % half_N
+    offs_k = tl.arange(0, BLOCK_SIZE_K)
+    src_row = offs_token // top_k
+
+    a_ptrs = a_ptr + (src_row[:, None] * stride_am + offs_k[None, :] * stride_ak)
+    b_gate_ptrs = b_ptr + off_experts * stride_be + (offs_k[:, None] * stride_bk + offs_n[None, :] * stride_bn)
+    b_up_ptrs = b_gate_ptrs + half_N * stride_bn
+
+    a_scale_base = a_scale_ptr + src_row * stride_asm
+    offs_bsn_gate = offs_n // group_n
+    offs_bsn_up = (half_N + offs_n) // group_n
+    bg_scale_base = b_scale_ptr + off_experts * stride_bse + offs_bsn_gate * stride_bsn
+    bu_scale_base = b_scale_ptr + off_experts * stride_bse + offs_bsn_up * stride_bsn
+
+    gate = tl.zeros((BLOCK_SIZE_M, BLOCK_HALF_N), dtype=tl.float32)
+    up = tl.zeros((BLOCK_SIZE_M, BLOCK_HALF_N), dtype=tl.float32)
+    for k_start in range(0, K, BLOCK_SIZE_K):
+        if even_Ks:
+            a = tl.load(a_ptrs, mask=token_mask[:, None], other=0.0)
+            b_gate = tl.load(b_gate_ptrs)
+            b_up = tl.load(b_up_ptrs)
+        else:
+            k_mask = offs_k < K - k_start
+            a = tl.load(a_ptrs, mask=token_mask[:, None] & k_mask[None, :], other=0.0)
+            b_gate = tl.load(b_gate_ptrs, mask=k_mask[:, None], other=0.0)
+            b_up = tl.load(b_up_ptrs, mask=k_mask[:, None], other=0.0)
+        ks = k_start // group_k
+        a_s = tl.load(a_scale_base + ks * stride_ask, mask=token_mask, other=0.0)
+        bg_s = tl.load(bg_scale_base + ks * stride_bsk)
+        bu_s = tl.load(bu_scale_base + ks * stride_bsk)
+        gate += tl.dot(a, b_gate) * a_s[:, None] * bg_s[None, :]
+        up += tl.dot(a, b_up) * a_s[:, None] * bu_s[None, :]
+        a_ptrs += BLOCK_SIZE_K * stride_ak
+        b_gate_ptrs += BLOCK_SIZE_K * stride_bk
+        b_up_ptrs += BLOCK_SIZE_K * stride_bk
+
+    gate_c = tl.minimum(gate, SWIGLU_LIMIT)
+    up_c = tl.maximum(tl.minimum(up, SWIGLU_LIMIT), -SWIGLU_LIMIT)
+    out_act = (gate_c * tl.sigmoid(SWIGLU_ALPHA * gate_c) * (up_c + 1.0)).to(compute_type)
+    offs_out = pid_n * BLOCK_HALF_N + tl.arange(0, BLOCK_HALF_N)
+    c_ptrs = c_ptr + stride_cm * offs_token[:, None] + stride_cn * offs_out[None, :]
+    tl.store(c_ptrs, out_act, mask=token_mask[:, None] & (offs_out[None, :] < half_N))
+
+
+@triton.jit
+def _fused_moe_fp8_down_kernel(
+    a_ptr,
+    a_scale_ptr,
+    b_ptr,
+    b_scale_ptr,
+    c_ptr,
+    topk_weights_ptr,
+    sorted_token_ids_ptr,
+    expert_ids_ptr,
+    num_tokens_post_padded_ptr,
+    N,
+    K,
+    EM,
+    num_valid_tokens,
+    stride_am,
+    stride_ak,
+    stride_asm,
+    stride_ask,
+    stride_be,
+    stride_bk,
+    stride_bn,
+    stride_bse,
+    stride_bsk,
+    stride_bsn,
+    stride_cm,
+    stride_cn,
+    group_n: tl.constexpr,
+    group_k: tl.constexpr,
+    BLOCK_SIZE_M: tl.constexpr,
+    BLOCK_SIZE_N: tl.constexpr,
+    BLOCK_SIZE_K: tl.constexpr,
+    GROUP_SIZE_M: tl.constexpr,
+    compute_type: tl.constexpr,
+    even_Ks: tl.constexpr,
+):
+    """W8A8 FP8 block-128 grouped down-projection GEMM with routed-weight scaling."""
+
+    pid = tl.program_id(axis=0)
+    num_pid_m = tl.cdiv(EM, BLOCK_SIZE_M)
+    num_pid_n = tl.cdiv(N, BLOCK_SIZE_N)
+    num_pid_in_group = GROUP_SIZE_M * num_pid_n
+    group_id = pid // num_pid_in_group
+    first_pid_m = group_id * GROUP_SIZE_M
+    group_size_m = min(num_pid_m - first_pid_m, GROUP_SIZE_M)
+    pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m)
+    pid_n = (pid % num_pid_in_group) // group_size_m
+
+    num_tokens_post_padded = tl.load(num_tokens_post_padded_ptr)
+    if pid_m * BLOCK_SIZE_M >= num_tokens_post_padded:
+        return
+    offs_token_id = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M).to(tl.int64)
+    offs_token = tl.load(sorted_token_ids_ptr + offs_token_id).to(tl.int64)
+    token_mask = offs_token < num_valid_tokens
+    off_experts = tl.load(expert_ids_ptr + pid_m).to(tl.int64)
+    if off_experts == -1:
+        offs_cn = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
+        c_ptrs = c_ptr + stride_cm * offs_token[:, None] + stride_cn * offs_cn[None, :]
+        zeros = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=compute_type)
+        tl.store(c_ptrs, zeros, mask=token_mask[:, None] & (offs_cn[None, :] < N))
+        return
+
+    offs_bn = (pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N).to(tl.int64)) % N
+    offs_k = tl.arange(0, BLOCK_SIZE_K)
+    a_ptrs = a_ptr + (offs_token[:, None] * stride_am + offs_k[None, :] * stride_ak)
+    b_ptrs = b_ptr + off_experts * stride_be + (offs_k[:, None] * stride_bk + offs_bn[None, :] * stride_bn)
+
+    a_scale_base = a_scale_ptr + offs_token * stride_asm
+    offs_bsn = offs_bn // group_n
+    bd_scale_base = b_scale_ptr + off_experts * stride_bse + offs_bsn * stride_bsn
+
+    acc = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
+    for k_start in range(0, K, BLOCK_SIZE_K):
+        if even_Ks:
+            a = tl.load(a_ptrs, mask=token_mask[:, None], other=0.0)
+            b = tl.load(b_ptrs)
+        else:
+            k_mask = offs_k < K - k_start
+            a = tl.load(a_ptrs, mask=token_mask[:, None] & k_mask[None, :], other=0.0)
+            b = tl.load(b_ptrs, mask=k_mask[:, None], other=0.0)
+        ks = k_start // group_k
+        a_s = tl.load(a_scale_base + ks * stride_ask, mask=token_mask, other=0.0)
+        b_s = tl.load(bd_scale_base + ks * stride_bsk)
+        acc += tl.dot(a, b) * a_s[:, None] * b_s[None, :]
+        a_ptrs += BLOCK_SIZE_K * stride_ak
+        b_ptrs += BLOCK_SIZE_K * stride_bk
+
+    moe_weight = tl.load(topk_weights_ptr + offs_token, mask=token_mask, other=0.0)
+    acc = acc * moe_weight[:, None]
+    offs_cn = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
+    c_ptrs = c_ptr + stride_cm * offs_token[:, None] + stride_cn * offs_cn[None, :]
+    tl.store(c_ptrs, acc.to(compute_type), mask=token_mask[:, None] & (offs_cn[None, :] < N))
+
+
+def fp8_triton_moe_forward(
+    x_heads: torch.Tensor,
+    probabilities: torch.Tensor,
+    indices: torch.Tensor,
+    packed_w13: torch.Tensor,
+    packed_w13_scale: torch.Tensor,
+    w2_nt: torch.Tensor,
+    w2_nt_scale: torch.Tensor,
+    align_routes_fn: Any,
+    route_buffers: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+) -> torch.Tensor:
+    """Run MAGI-2 Multi-Head MoE via W8A8 FP8 block-128 Triton grouped GEMMs."""
+
+    if not HAS_TRITON:
+        raise RuntimeError("Triton is required for fp8_triton_moe_forward")
+
+    num_tokens, num_heads, hidden_size = x_heads.shape
+    top_k = probabilities.shape[-1]
+    num_experts = packed_w13.shape[0]
+    if num_experts % num_heads:
+        raise ValueError("expert bank must be divisible by local MoE heads")
+    if num_tokens == 0:
+        return torch.zeros_like(x_heads)
+
+    experts_per_head = num_experts // num_heads
+    head_offsets = torch.arange(0, num_experts, experts_per_head, device=x_heads.device, dtype=torch.int32)
+    token_major_ids = indices.transpose(0, 1).to(torch.int32, memory_format=torch.contiguous_format)
+    route_ids = (token_major_ids + head_offsets.view(1, num_heads, 1)).view(num_tokens * num_heads, top_k)
+    route_weights = probabilities.transpose(0, 1).reshape(num_tokens * num_heads, top_k).contiguous()
+    sorted_ids, expert_ids, num_padded = align_routes_fn(route_ids, num_experts, 128, route_buffers)
+
+    hidden = x_heads.reshape(num_tokens * num_heads, hidden_size).contiguous()
+    a1_fp8, a1_scale = per_token_group_quant_fp8_128(hidden)
+
+    half_n = packed_w13.shape[1] // 2
+    num_routes = num_tokens * num_heads * top_k
+    intermediate = torch.empty((num_routes, half_n), device=x_heads.device, dtype=x_heads.dtype)
+
+    block_m = 128
+    block_half_n = 64 if half_n >= 64 else triton.next_power_of_2(half_n)
+    block_n_down = 128 if hidden_size >= 128 else triton.next_power_of_2(hidden_size)
+    block_k = 128 if (hidden_size >= 128 and half_n >= 128) else 64
+    num_warps = 8 if current_omni_platform.is_musa() else 4
+    num_stages = 1 if current_omni_platform.is_musa() else 2
+    compute_type = tl.bfloat16 if x_heads.dtype == torch.bfloat16 else tl.float16
+
+    grid_w13 = (triton.cdiv(sorted_ids.shape[0], block_m) * triton.cdiv(half_n, block_half_n),)
+    _fused_moe_fp8_gate_up_kernel[grid_w13](
+        a1_fp8,
+        a1_scale,
+        packed_w13,
+        packed_w13_scale,
+        intermediate,
+        sorted_ids,
+        expert_ids,
+        num_padded,
+        half_n,
+        hidden_size,
+        sorted_ids.shape[0],
+        num_routes,
+        a1_fp8.stride(0),
+        a1_fp8.stride(1),
+        a1_scale.stride(0),
+        a1_scale.stride(1),
+        packed_w13.stride(0),
+        packed_w13.stride(2),
+        packed_w13.stride(1),
+        packed_w13_scale.stride(0),
+        packed_w13_scale.stride(2),
+        packed_w13_scale.stride(1),
+        intermediate.stride(0),
+        intermediate.stride(1),
+        group_n=FP8_BLOCK_SIZE,
+        group_k=FP8_BLOCK_SIZE,
+        BLOCK_SIZE_M=block_m,
+        BLOCK_HALF_N=block_half_n,
+        BLOCK_SIZE_K=block_k,
+        GROUP_SIZE_M=16,
+        top_k=top_k,
+        compute_type=compute_type,
+        even_Ks=(hidden_size % block_k == 0),
+        SWIGLU_ALPHA=1.702,
+        SWIGLU_LIMIT=7.0,
+        num_warps=num_warps,
+        num_stages=num_stages,
+    )
+
+    a2_fp8, a2_scale = per_token_group_quant_fp8_128(intermediate)
+    route_output = torch.empty((num_tokens * num_heads, top_k, hidden_size), device=x_heads.device, dtype=x_heads.dtype)
+    grid_w2 = (triton.cdiv(sorted_ids.shape[0], block_m) * triton.cdiv(hidden_size, block_n_down),)
+    _fused_moe_fp8_down_kernel[grid_w2](
+        a2_fp8,
+        a2_scale,
+        w2_nt,
+        w2_nt_scale,
+        route_output,
+        route_weights,
+        sorted_ids,
+        expert_ids,
+        num_padded,
+        hidden_size,
+        half_n,
+        sorted_ids.shape[0],
+        num_routes,
+        a2_fp8.stride(0),
+        a2_fp8.stride(1),
+        a2_scale.stride(0),
+        a2_scale.stride(1),
+        w2_nt.stride(0),
+        w2_nt.stride(2),
+        w2_nt.stride(1),
+        w2_nt_scale.stride(0),
+        w2_nt_scale.stride(2),
+        w2_nt_scale.stride(1),
+        route_output.stride(-2),
+        route_output.stride(-1),
+        group_n=FP8_BLOCK_SIZE,
+        group_k=FP8_BLOCK_SIZE,
+        BLOCK_SIZE_M=block_m,
+        BLOCK_SIZE_N=block_n_down,
+        BLOCK_SIZE_K=block_k,
+        GROUP_SIZE_M=16,
+        compute_type=compute_type,
+        even_Ks=(half_n % block_k == 0),
+        num_warps=num_warps,
+        num_stages=num_stages,
+    )
+    return route_output.sum(dim=1).view(num_tokens, num_heads, hidden_size)
+
+
+def fp8_deepgemm_moe_forward(
+    x_heads: torch.Tensor,
+    probabilities: torch.Tensor,
+    indices: torch.Tensor,
+    packed_w13: torch.Tensor,
+    packed_w13_scale: torch.Tensor,
+    w2_nt: torch.Tensor,
+    w2_nt_scale: torch.Tensor,
+    swiglu7_pair_fn: Any,
+) -> torch.Tensor:
+    """Optional DeepGEMM ``m_grouped_fp8_gemm_nt_contiguous`` MoE backend."""
+
+    from vllm.model_executor.layers.fused_moe.deep_gemm_utils import (
+        compute_aligned_M_and_alignment,
+        deepgemm_moe_permute,
+        deepgemm_unpermute_and_reduce,
+    )
+    from vllm.utils.deep_gemm import (
+        get_mk_alignment_for_contiguous_layout,
+        m_grouped_fp8_gemm_nt_contiguous,
+        mk_alignment_scope,
+    )
+
+    num_tokens, num_heads, hidden_size = x_heads.shape
+    if num_tokens == 0:
+        return torch.zeros_like(x_heads)
+    top_k = probabilities.shape[-1]
+    num_experts = packed_w13.shape[0]
+    experts_per_head = num_experts // num_heads
+
+    head_offsets = torch.arange(0, num_experts, experts_per_head, device=x_heads.device, dtype=torch.int32)
+    token_major_ids = indices.transpose(0, 1).to(torch.int32, memory_format=torch.contiguous_format)
+    topk_ids = (token_major_ids + head_offsets.view(1, num_heads, 1)).view(num_tokens * num_heads, top_k)
+    topk_weights = probabilities.transpose(0, 1).reshape(num_tokens * num_heads, top_k).contiguous()
+
+    hidden = x_heads.reshape(num_tokens * num_heads, hidden_size).contiguous()
+    a1q, a1q_scale = per_token_group_quant_fp8_128(hidden)
+    m_rows = topk_ids.size(0)
+    align = get_mk_alignment_for_contiguous_layout()[0]
+    m_sum, _ = compute_aligned_M_and_alignment(
+        M=m_rows,
+        num_topk=top_k,
+        local_num_experts=num_experts,
+        alignment=align,
+        expert_tokens_meta=None,
+    )
+    a1q_perm = empty_fp8_like_shape((m_sum, hidden_size), device=x_heads.device)
+    a1q_p, a1q_s_p, expert_ids, inv_perm, align_used = deepgemm_moe_permute(
+        aq=a1q,
+        aq_scale=a1q_scale,
+        topk_ids=topk_ids,
+        local_num_experts=num_experts,
+        expert_map=None,
+        expert_tokens_meta=None,
+        aq_out=a1q_perm,
+    )
+    n_w13 = packed_w13.size(1)
+    half_n = n_w13 // 2
+    with mk_alignment_scope(align_used):
+        mm1_out = torch.empty((m_sum, n_w13), dtype=torch.bfloat16, device=x_heads.device)
+        m_grouped_fp8_gemm_nt_contiguous(
+            (a1q_p, a1q_s_p.contiguous()),
+            (packed_w13, packed_w13_scale.contiguous()),
+            mm1_out,
+            expert_ids,
+        )
+        act = swiglu7_pair_fn(mm1_out[:, :half_n], mm1_out[:, half_n:])
+        a2q, a2q_scale = per_token_group_quant_fp8_128(act.contiguous())
+        mm2_out = torch.empty((m_sum, hidden_size), dtype=torch.bfloat16, device=x_heads.device)
+        m_grouped_fp8_gemm_nt_contiguous(
+            (a2q, a2q_scale.contiguous()),
+            (w2_nt, w2_nt_scale.contiguous()),
+            mm2_out,
+            expert_ids,
+        )
+    out = torch.empty((m_rows, hidden_size), dtype=torch.bfloat16, device=x_heads.device)
+    deepgemm_unpermute_and_reduce(
+        a=mm2_out,
+        topk_ids=topk_ids,
+        topk_weights=topk_weights,
+        inv_perm=inv_perm,
+        expert_map=None,
+        output=out,
+    )
+    return out.to(x_heads.dtype).view(num_tokens, num_heads, hidden_size)
+
+
+def torch_fp8_mh_moe_forward(
+    x_heads: torch.Tensor,
+    gather_ids: torch.Tensor,
+    probs: torch.Tensor,
+    expert_offsets: torch.Tensor,
+    w_gate: torch.Tensor,
+    w_gate_scale: torch.Tensor,
+    w_up: torch.Tensor,
+    w_up_scale: torch.Tensor,
+    w_down: torch.Tensor,
+    w_down_scale: torch.Tensor,
+    swiglu7_pair_fn: Any,
+) -> torch.Tensor:
+    """Exact W8A8 block-128 dynamic-quant CPU/device reference for Multi-Head MoE."""
+
+    output = torch.zeros_like(x_heads)
+    experts_per_head = (expert_offsets.numel() - 1) // x_heads.shape[1]
+    for flat_expert in range(expert_offsets.numel() - 1):
+        begin = int(expert_offsets[flat_expert].item())
+        end = int(expert_offsets[flat_expert + 1].item())
+        if begin == end:
+            continue
+        head = flat_expert // experts_per_head
+        token_ids = gather_ids[begin:end].long()
+        expert_input = x_heads.index_select(0, token_ids)[:, head].contiguous()
+        xq, xs = quantize_activation_per_token_group128_torch(expert_input)
+        x_deq = (
+            xq.to(torch.float32)
+            .view(expert_input.shape[0], -1, FP8_BLOCK_SIZE)
+            .mul(xs.unsqueeze(-1))
+            .reshape_as(expert_input)
+        )
+        wg = dequantize_fp8_block128(w_gate[flat_expert], w_gate_scale[flat_expert], out_dtype=torch.float32)
+        wu = dequantize_fp8_block128(w_up[flat_expert], w_up_scale[flat_expert], out_dtype=torch.float32)
+        gate = (x_deq @ wg).to(x_heads.dtype)
+        up = (x_deq @ wu).to(x_heads.dtype)
+        hidden = swiglu7_pair_fn(gate, up).contiguous()
+        hq, hs = quantize_activation_per_token_group128_torch(hidden)
+        h_deq = (
+            hq.to(torch.float32)
+            .view(hidden.shape[0], -1, FP8_BLOCK_SIZE)
+            .mul(hs.unsqueeze(-1))
+            .reshape_as(hidden)
+        )
+        wd = dequantize_fp8_block128(w_down[flat_expert], w_down_scale[flat_expert], out_dtype=torch.float32)
+        expert_output = (h_deq @ wd).mul(probs[begin:end, None].float()).to(output.dtype)
+        output[:, head].index_add_(0, token_ids, expert_output)
+    return output
+
+
+def round_up_to_multiple(n: int, mult: int) -> int:
+    return math.ceil(n / mult) * mult

@@ -15,6 +15,8 @@ from dataclasses import dataclass, field
 
 import torch
 
+from .fp8_block128 import Magi2Fp8Block128Config
+
 
 @dataclass(frozen=True)
 class Magi2MHCConfig:
@@ -64,6 +66,7 @@ class Magi2PreviewConfig:
     attention_gating: bool = True
     mhc: Magi2MHCConfig = field(default_factory=Magi2MHCConfig)
     moe: Magi2MoEConfig = field(default_factory=Magi2MoEConfig)
+    fp8_config: Magi2Fp8Block128Config = field(default_factory=Magi2Fp8Block128Config)
 
     @property
     def num_attention_heads(self) -> int:

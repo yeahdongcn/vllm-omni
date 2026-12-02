@@ -28,6 +28,8 @@ class Magi2MultiHeadMoE(BF16Magi2MultiHeadMoE):
     """MUSA experts retain native routing and their original BF16 settings."""
 
     def _local_forward(self, x_heads: torch.Tensor) -> torch.Tensor:
+        if self.fp8_block128:
+            return self._run_fp8_moe_local_forward(x_heads)
         probabilities, indices = self._route(x_heads)
         if (
             x_heads.device.type == "musa"

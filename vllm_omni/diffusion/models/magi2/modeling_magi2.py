@@ -30,12 +30,14 @@ from vllm_omni.platforms import current_omni_platform
 from .attention import Magi2PackedAttentionKernel, VarlenHandler
 from .common_layers import (
     ElementWiseFourierEmbed,
+    Magi2GroupedLinear,
     MHCTensorTuple,
     ModalityDispatcher,
     make_grouped_linear,
     swiglu7,
 )
 from .configuration_magi2 import Magi2PreviewConfig
+from .fp8_block128 import copy_fp8_bytes_, dequantize_fp8_block128
 from .layers import (
     Magi2MultiHeadMoE,
     Magi2MultiHeadMoEConfig,
@@ -74,6 +76,7 @@ class Magi2Attention(nn.Module):
         global_q_size = config.num_heads_q * self.head_dim
         global_kv_size = config.num_heads_kv * self.head_dim
 
+        fp8_linear = config.fp8_config.enabled and config.fp8_config.runtime_fp8_grouped_linear
         self.pre_norm = MultiModalityRMSNorm(
             config.hidden_size,
             num_modality=num_modality,
@@ -85,6 +88,7 @@ class Magi2Attention(nn.Module):
             bias=False,
             dtype=config.params_dtype,
             parallel_mode="column",
+            fp8_block128=False,
         )
         self.linear_qkv = make_grouped_linear(
             config.hidden_size,
@@ -94,6 +98,7 @@ class Magi2Attention(nn.Module):
             dtype=config.params_dtype,
             parallel_mode="column",
             qkv_splits=(global_q_size, global_kv_size, global_kv_size),
+            fp8_block128=fp8_linear,
         )
         self.linear_proj = make_grouped_linear(
             global_q_size,
@@ -102,6 +107,7 @@ class Magi2Attention(nn.Module):
             bias=False,
             dtype=config.params_dtype,
             parallel_mode="row",
+            fp8_block128=fp8_linear,
         )
         self.tp_group = self.linear_qkv.tp_group
         self.num_heads_q = config.num_heads_q // self.tp_group.world_size
@@ -251,6 +257,7 @@ class Magi2MLP(nn.Module):
         # 128-channel rounding unit while retaining the same formula family.
         if intermediate_size == 0:
             intermediate_size = max(1, int(config.hidden_size * config.intermediate_factor * 2 / 3))
+        fp8_linear = config.fp8_config.enabled and config.fp8_config.runtime_fp8_grouped_linear
         self.intermediate_size = intermediate_size
         self.pre_norm = MultiModalityRMSNorm(config.hidden_size, num_modality=num_modality)
         self.up_gate_proj = make_grouped_linear(
@@ -260,6 +267,7 @@ class Magi2MLP(nn.Module):
             bias=False,
             dtype=config.params_dtype,
             parallel_mode="column",
+            fp8_block128=fp8_linear,
         )
         self.down_proj = make_grouped_linear(
             intermediate_size,
@@ -268,6 +276,7 @@ class Magi2MLP(nn.Module):
             bias=False,
             dtype=config.params_dtype,
             parallel_mode="row",
+            fp8_block128=fp8_linear,
         )
 
     def forward(self, hidden_states: torch.Tensor, dispatcher: ModalityDispatcher) -> torch.Tensor:
@@ -281,6 +290,8 @@ class Magi2MultiHeadMoELayer(nn.Module):
     def __init__(self, config: Magi2PreviewConfig) -> None:
         super().__init__()
         moe = config.moe
+        fp8_linear = config.fp8_config.enabled and config.fp8_config.runtime_fp8_grouped_linear
+        fp8_moe = config.fp8_config.enabled and config.fp8_config.quantize_moe
         self.config = config
         self.pre_norm = MultiModalityRMSNorm(config.hidden_size, num_modality=3)
         self.split_linear = make_grouped_linear(
@@ -289,6 +300,7 @@ class Magi2MultiHeadMoELayer(nn.Module):
             bias=False,
             dtype=config.params_dtype,
             parallel_mode="column",
+            fp8_block128=fp8_linear,
         )
         self.moe_mlp = Magi2MultiHeadMoE(
             Magi2MultiHeadMoEConfig(
@@ -301,6 +313,7 @@ class Magi2MultiHeadMoELayer(nn.Module):
                 score_func=moe.score_function,  # type: ignore[arg-type]
                 route_norm=moe.normalize_routing_weights,
                 route_scale=moe.routing_scale,
+                fp8_block128=fp8_moe,
             )
         )
         # Head-EP may shard the MoE heads across a subgroup of the SP ranks, so
@@ -325,6 +338,7 @@ class Magi2MultiHeadMoELayer(nn.Module):
             bias=False,
             dtype=config.params_dtype,
             parallel_mode="row",
+            fp8_block128=fp8_linear,
         )
         self.shared_expert_fc1 = make_grouped_linear(
             config.hidden_size,
@@ -332,6 +346,7 @@ class Magi2MultiHeadMoELayer(nn.Module):
             bias=False,
             dtype=config.params_dtype,
             parallel_mode="column",
+            fp8_block128=fp8_linear,
         )
         self.shared_expert_fc2 = make_grouped_linear(
             moe.shared_expert_intermediate_size,
@@ -339,6 +354,7 @@ class Magi2MultiHeadMoELayer(nn.Module):
             bias=False,
             dtype=config.params_dtype,
             parallel_mode="row",
+            fp8_block128=fp8_linear,
         )
         self.modality_specific_shared_expert_fc1 = make_grouped_linear(
             config.hidden_size,
@@ -347,6 +363,7 @@ class Magi2MultiHeadMoELayer(nn.Module):
             bias=False,
             dtype=config.params_dtype,
             parallel_mode="column",
+            fp8_block128=fp8_linear,
         )
         self.modality_specific_shared_expert_fc2 = make_grouped_linear(
             moe.modality_shared_expert_intermediate_size,
@@ -355,6 +372,7 @@ class Magi2MultiHeadMoELayer(nn.Module):
             bias=False,
             dtype=config.params_dtype,
             parallel_mode="row",
+            fp8_block128=fp8_linear,
         )
 
     def ep_sequence_split_sizes(self, cp_split_sizes: list[int] | torch.Tensor) -> list[int] | None:
@@ -780,6 +798,9 @@ class Magi2PreviewTransformer(nn.Module):
         ".moe_mlp.W_gate",
         ".moe_mlp.W_up",
         ".moe_mlp.W_down",
+        ".moe_mlp.W_gate_scale_inv",
+        ".moe_mlp.W_up_scale_inv",
+        ".moe_mlp.W_down_scale_inv",
         ".moe_mlp.router.expert_bias",
         ".moe_mlp.router.expert_bias_ema",
     )
@@ -902,11 +923,16 @@ class Magi2PreviewTransformer(nn.Module):
             text_indices=torch.nonzero(modality_mapping == int(Modality.TEXT)).flatten(),
         )
 
-    def _moe_for_weight(self, name: str) -> Magi2MultiHeadMoE | None:
+    def _moe_for_weight(
+        self,
+        name: str,
+        modules_by_name: dict[str, nn.Module] | None = None,
+    ) -> Magi2MultiHeadMoE | None:
         if ".moe_mlp." not in name:
             return None
         module_name = name.split(".moe_mlp.", 1)[0] + ".moe_mlp"
-        module = dict(self.named_modules()).get(module_name)
+        lookup = modules_by_name if modules_by_name is not None else dict(self.named_modules())
+        module = lookup.get(module_name)
         return module if isinstance(module, Magi2MultiHeadMoE) else None
 
     def validate_loaded_weights(self, loaded_names: set[str]) -> None:
@@ -919,8 +945,22 @@ class Magi2PreviewTransformer(nn.Module):
         if missing:
             raise ValueError(f"MAGI-2 Preview mmap loading is missing {len(missing)} weights: {sorted(missing)[:8]}")
 
+    def _grouped_linear_for_weight(
+        self,
+        name: str,
+        modules_by_name: dict[str, nn.Module] | None = None,
+    ) -> tuple[Magi2GroupedLinear, str] | None:
+        lookup = modules_by_name if modules_by_name is not None else dict(self.named_modules())
+        for suffix in (".weight_scale_inv", ".weight"):
+            if name.endswith(suffix):
+                module_name = name[: -len(suffix)]
+                module = lookup.get(module_name)
+                if isinstance(module, Magi2GroupedLinear):
+                    return module, suffix
+        return None
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        """Strictly load and TP/MoE-slice the released Preview checkpoint.
+        """Strictly load and TP/MoE-slice the released or FP8 block-128 Preview checkpoint.
 
         This is the ordinary loader used by resident and rank-local DLO
         deployments.  DLO+AllGather uses the pipeline's mmap mapping and the
@@ -928,14 +968,54 @@ class Magi2PreviewTransformer(nn.Module):
         """
 
         targets = self.state_dict(keep_vars=True)
+        modules_by_name = dict(self.named_modules())
         loaded: set[str] = set()
+        dequant_linear_on_load = (
+            self.config.fp8_config.enabled
+            and self.config.fp8_config.checkpoint_has_fp8_grouped_linear
+            and not self.config.fp8_config.runtime_fp8_grouped_linear
+        )
+        pending_dequant_weights: dict[str, torch.Tensor] = {}
+        pending_dequant_scales: dict[str, torch.Tensor] = {}
+
+        def _try_finish_dequant_linear(mod_name: str, gl_mod: Magi2GroupedLinear) -> None:
+            if mod_name not in pending_dequant_weights or mod_name not in pending_dequant_scales:
+                return
+            w_fp8 = pending_dequant_weights.pop(mod_name)
+            w_scale = pending_dequant_scales.pop(mod_name)
+            w_shard = gl_mod.shard_checkpoint_weight(w_fp8)
+            s_shard = gl_mod.shard_checkpoint_weight_scale(w_scale)
+            target_param = targets[f"{mod_name}.weight"]
+            deq = dequantize_fp8_block128(w_shard, s_shard, out_dtype=target_param.dtype)
+            if tuple(target_param.shape) != tuple(deq.shape):
+                raise ValueError(
+                    f"MAGI-2 dequantized weight {mod_name!r} has shape {tuple(deq.shape)}, expected {tuple(target_param.shape)}"
+                )
+            with torch.no_grad():
+                target_param.copy_(deq.to(device=target_param.device, dtype=target_param.dtype))
+            loaded.add(f"{mod_name}.weight")
+
         for raw_name, checkpoint_tensor in weights:
             name = raw_name.removeprefix("transformer.")
+            if dequant_linear_on_load:
+                gl_info = self._grouped_linear_for_weight(name, modules_by_name)
+                if gl_info is not None:
+                    gl_mod, suffix = gl_info
+                    mod_name = name[: -len(suffix)]
+                    if suffix == ".weight" and checkpoint_tensor.dtype == torch.float8_e4m3fn:
+                        pending_dequant_weights[mod_name] = checkpoint_tensor
+                        _try_finish_dequant_linear(mod_name, gl_mod)
+                        continue
+                    if suffix == ".weight_scale_inv":
+                        pending_dequant_scales[mod_name] = checkpoint_tensor
+                        _try_finish_dequant_linear(mod_name, gl_mod)
+                        continue
+
             if name not in targets:
                 raise ValueError(f"unexpected MAGI-2 preview checkpoint weight {raw_name!r}")
             target = targets[name]
             checkpoint_transform = getattr(target, "checkpoint_weight_transform", None)
-            moe = self._moe_for_weight(name)
+            moe = self._moe_for_weight(name, modules_by_name)
             if callable(checkpoint_transform):
                 checkpoint_tensor = checkpoint_transform(checkpoint_tensor)
             elif moe is not None and name.endswith(self._EP_SHARDED_SUFFIXES):
@@ -945,8 +1025,16 @@ class Magi2PreviewTransformer(nn.Module):
                     f"MAGI-2 weight {name!r} has shape {tuple(checkpoint_tensor.shape)}, expected {tuple(target.shape)}"
                 )
             with torch.no_grad():
-                target.copy_(checkpoint_tensor.to(device=target.device, dtype=target.dtype))
+                if target.dtype == torch.float8_e4m3fn and checkpoint_tensor.dtype == torch.float8_e4m3fn:
+                    src_u8 = checkpoint_tensor.view(torch.uint8).to(device=target.device)
+                    copy_fp8_bytes_(target, src_u8.view(torch.float8_e4m3fn))
+                else:
+                    target.copy_(checkpoint_tensor.to(device=target.device, dtype=target.dtype))
             loaded.add(name)
+
+        if pending_dequant_weights or pending_dequant_scales:
+            unpaired = sorted(set(pending_dequant_weights) ^ set(pending_dequant_scales))
+            raise ValueError(f"MAGI-2 FP8 GroupedLinear dequantization has unpaired tensors: {unpaired[:8]}")
 
         if (os.environ.get("MAGI2_ROUTER_BIAS_SOURCE") or "ema").strip().lower() != "main":
             for module_name, module in self.named_modules():

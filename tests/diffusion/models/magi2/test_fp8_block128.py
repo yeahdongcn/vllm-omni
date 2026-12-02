@@ -1,0 +1,435 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
+from __future__ import annotations
+
+import json
+from dataclasses import replace
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from tests.diffusion.models.magi2.test_pipeline_magi2 import _checkpoint_tree, _topology_config
+from vllm_omni.diffusion.models.magi2.attention import VarlenHandler
+from vllm_omni.diffusion.models.magi2.common_layers import Magi2GroupedLinear, ModalityDispatcher
+from vllm_omni.diffusion.models.magi2.configuration_magi2 import (
+    Magi2MHCConfig,
+    Magi2MoEConfig,
+    Magi2PreviewConfig,
+)
+from vllm_omni.diffusion.models.magi2.fp8_block128 import (
+    FP8_BLOCK_SIZE,
+    FP8_E4M3_MAX,
+    Magi2Fp8Block128Config,
+    dequantize_fp8_block128,
+    fp8_deepgemm_moe_forward,
+    fp8_triton_moe_forward,
+    quantize_activation_per_token_group128_torch,
+    resolve_magi2_fp8_config,
+    torch_fp8_mh_moe_forward,
+)
+from vllm_omni.diffusion.models.magi2.layers import MultiModalityRMSNorm
+from vllm_omni.diffusion.models.magi2.layers.cuda.fused_moe_kernels import (
+    _align_bf16_routes,
+    global_sort_routes,
+)
+from vllm_omni.diffusion.models.magi2.layers.cuda.mh_moe import (
+    Magi2MultiHeadMoE as CudaMagi2MultiHeadMoE,
+)
+from vllm_omni.diffusion.models.magi2.layers.native.mh_moe import (
+    Magi2MultiHeadMoEConfig,
+    swiglu7_pair,
+)
+from vllm_omni.diffusion.models.magi2.modeling_magi2 import Magi2PreviewTransformer, Modality
+from vllm_omni.diffusion.models.magi2.parallel import Magi2ParallelGroup
+from vllm_omni.diffusion.models.magi2.pipeline_magi2 import _validate_native_topology
+
+pytestmark = [pytest.mark.diffusion, pytest.mark.core_model]
+
+
+def _quantize_weight_block128(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize a 2D or 3D weight tensor using the exact block-128 true-division rule."""
+    *prefix, r, c = weight.shape
+    blk = weight.to(torch.float32).reshape(*prefix, r // FP8_BLOCK_SIZE, FP8_BLOCK_SIZE, c // FP8_BLOCK_SIZE, FP8_BLOCK_SIZE)
+    amax = blk.abs().amax(dim=(-3, -1))
+    scale_inv = (amax / FP8_E4M3_MAX).clamp(min=1e-12).contiguous()
+    w_fp8 = (
+        (blk / scale_inv.unsqueeze(-1).unsqueeze(-3))
+        .clamp(-FP8_E4M3_MAX, FP8_E4M3_MAX)
+        .to(torch.float8_e4m3fn)
+        .reshape_as(weight)
+        .contiguous()
+    )
+    return w_fp8, scale_inv
+
+
+def _accelerator_device() -> torch.device | None:
+    if hasattr(torch, "musa") and torch.musa.is_available():
+        return torch.device("musa:0")
+    if torch.cuda.is_available():
+        return torch.device("cuda:0")
+    return None
+
+
+def _rel_l1(candidate: torch.Tensor, reference: torch.Tensor) -> float:
+    diff = (candidate.float() - reference.float()).abs().sum().item()
+    denom = reference.float().abs().sum().clamp(min=1e-8).item()
+    return float(diff / denom)
+
+
+def _fp8_tiny_preview_config(fp8_config: Magi2Fp8Block128Config) -> Magi2PreviewConfig:
+    # Use 128-aligned dims so both GroupedLinear and MultiHeadMoE exercise true block-128 FP8.
+    return Magi2PreviewConfig(
+        num_layers=2,
+        hidden_size=256,
+        head_dim=128,
+        num_query_groups=1,
+        video_in_channels=16,
+        audio_in_channels=16,
+        text_in_channels=16,
+        intermediate_size=256,
+        multimodal_layers=(0, 1),
+        params_dtype=torch.bfloat16,
+        mhc=Magi2MHCConfig(num_streams=2),
+        moe=Magi2MoEConfig(
+            num_heads=2,
+            num_experts=4,
+            top_k=2,
+            expert_intermediate_size=128,
+            shared_expert_intermediate_size=128,
+            modality_shared_expert_intermediate_size=128,
+            layers=(1,),
+        ),
+        fp8_config=fp8_config,
+    )
+
+
+@pytest.mark.cpu
+def test_resolve_fp8_config_and_topology(tmp_path, monkeypatch):
+    _checkpoint_tree(tmp_path)
+    bf16_cfg = resolve_magi2_fp8_config(tmp_path)
+    assert not bf16_cfg.enabled
+
+    # Requesting --quantization fp8 on an unquantized BF16 checkpoint fails closed.
+    od_req_fp8 = SimpleNamespace(quantization_config=SimpleNamespace(get_name=lambda: "fp8"))
+    with pytest.raises(ValueError, match="pre-quantized FP8 block-128"):
+        resolve_magi2_fp8_config(tmp_path, od_req_fp8)
+
+    # Write valid preview/quantization_config.json.
+    qcfg_path = tmp_path / "preview" / "quantization_config.json"
+    qcfg_path.write_text(
+        json.dumps(
+            {
+                "quant_method": "fp8",
+                "fmt": "e4m3",
+                "activation_scheme": "dynamic",
+                "weight_block_size": [128, 128],
+                "quantized_moe": True,
+                "quantized_grouped_linear": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.delenv("MAGI2_FP8_GROUPED_LINEAR", raising=False)
+    opt1_cfg = resolve_magi2_fp8_config(tmp_path)
+    assert opt1_cfg.enabled
+    assert opt1_cfg.quantize_moe
+    assert opt1_cfg.checkpoint_has_fp8_grouped_linear
+    assert opt1_cfg.runtime_fp8_grouped_linear
+
+    monkeypatch.setenv("MAGI2_FP8_GROUPED_LINEAR", "0")
+    opt2_cfg = resolve_magi2_fp8_config(tmp_path)
+    assert opt2_cfg.enabled
+    assert opt2_cfg.checkpoint_has_fp8_grouped_linear
+    assert not opt2_cfg.runtime_fp8_grouped_linear
+
+    # 2-worker resident layout is rejected for BF16 but accepted for FP8 block-128.
+    two_gpu_topo = _topology_config(
+        sequence_parallel_size=2,
+        ulysses_degree=2,
+        additional_config={},
+    )
+    with pytest.raises(ValueError, match="world_size=2"):
+        _validate_native_topology(two_gpu_topo, fp8_config=bf16_cfg)
+    _validate_native_topology(two_gpu_topo, fp8_config=opt1_cfg)
+
+
+@pytest.mark.cpu
+def test_dequantize_and_dynamic_act_quant_roundtrip():
+    torch.manual_seed(0)
+    w2d = torch.randn(256, 384, dtype=torch.bfloat16) * 2.5
+    w2d_q, w2d_s = _quantize_weight_block128(w2d)
+    w2d_deq = dequantize_fp8_block128(w2d_q, w2d_s, out_dtype=torch.bfloat16)
+    assert _rel_l1(w2d_deq, w2d) < 0.03
+
+    w3d = torch.randn(3, 128, 256, dtype=torch.bfloat16) * 1.7
+    w3d_q, w3d_s = _quantize_weight_block128(w3d)
+    w3d_deq = dequantize_fp8_block128(w3d_q, w3d_s, out_dtype=torch.bfloat16)
+    assert _rel_l1(w3d_deq, w3d) < 0.03
+
+    act = torch.randn(17, 256, dtype=torch.bfloat16) * 3.0
+    aq, a_scale = quantize_activation_per_token_group128_torch(act)
+    assert aq.dtype == torch.float8_e4m3fn
+    assert a_scale.dtype == torch.float32
+    assert a_scale.shape == (17, 2)
+    act_deq = (aq.float().view(17, 2, 128) * a_scale.unsqueeze(-1)).reshape(17, 256)
+    assert _rel_l1(act_deq, act) < 0.03
+
+
+@pytest.mark.cpu
+def test_grouped_linear_fp8_tp_sharding_and_dtype_safety():
+    torch.manual_seed(42)
+    # Non-128-divisible out_features (e.g. linear_g out=24) must stay BF16.
+    linear_g = Magi2GroupedLinear(256, 24, num_experts=3, bias=False, dtype=torch.bfloat16, fp8_block128=True)
+    assert not linear_g.fp8_block128
+    assert linear_g.weight.dtype == torch.bfloat16
+    assert linear_g.weight_scale_inv is None
+
+    # Column-parallel QKV split sharding across TP=2.
+    w_full = torch.randn(3 * 512, 256, dtype=torch.bfloat16) * 0.5
+    wq_full, ws_full = _quantize_weight_block128(w_full)
+
+    full_layer = Magi2GroupedLinear(
+        256,
+        512,
+        num_experts=3,
+        bias=False,
+        dtype=torch.bfloat16,
+        qkv_splits=(256, 128, 128),
+        tp_group=Magi2ParallelGroup(None, 1, 0),
+        fp8_block128=True,
+    )
+    with torch.no_grad():
+        full_layer.weight.view(torch.uint8).copy_(wq_full.view(torch.uint8))
+        full_layer.weight_scale_inv.copy_(ws_full)
+
+    # Calling .to(dtype=torch.bfloat16) must NOT corrupt FP8 weights or FP32 scales.
+    full_layer.to(dtype=torch.bfloat16)
+    assert full_layer.weight.dtype == torch.float8_e4m3fn
+    assert full_layer.weight_scale_inv.dtype == torch.float32
+
+    shards_out = []
+    modalities = torch.tensor([0, 0, 1, 2, 1, 2])
+    disp = ModalityDispatcher(modalities, 3)
+    x = torch.randn(6, 256, dtype=torch.bfloat16)
+    ref_full = full_layer(x, disp).view(6, 512)
+
+    for rank in (0, 1):
+        tp_layer = Magi2GroupedLinear(
+            256,
+            512,
+            num_experts=3,
+            bias=False,
+            dtype=torch.bfloat16,
+            parallel_mode="column",
+            qkv_splits=(256, 128, 128),
+            tp_group=Magi2ParallelGroup(None, 2, rank),
+            fp8_block128=True,
+        )
+        w_sh = tp_layer.shard_checkpoint_weight(wq_full)
+        s_sh = tp_layer.shard_checkpoint_weight_scale(ws_full)
+        with torch.no_grad():
+            tp_layer.weight.view(torch.uint8).copy_(w_sh.view(torch.uint8))
+            tp_layer.weight_scale_inv.copy_(s_sh)
+        shards_out.append(tp_layer(x, disp))
+
+    # Reconstruct Q, K, V from the two column-TP shards.
+    q = torch.cat((shards_out[0][:, :128], shards_out[1][:, :128]), dim=-1)
+    k = torch.cat((shards_out[0][:, 128:192], shards_out[1][:, 128:192]), dim=-1)
+    v = torch.cat((shards_out[0][:, 192:], shards_out[1][:, 192:]), dim=-1)
+    torch.testing.assert_close(torch.cat((q, k, v), dim=-1), ref_full, rtol=0, atol=0)
+
+
+@pytest.mark.cpu
+def test_tiny_preview_load_weights_option1_and_option2():
+    torch.manual_seed(7)
+    bf16_model = Magi2PreviewTransformer(_fp8_tiny_preview_config(Magi2Fp8Block128Config(enabled=False)))
+    with torch.no_grad():
+        for p in bf16_model.parameters():
+            p.uniform_(-0.05, 0.05)
+        for mod in bf16_model.modules():
+            if isinstance(mod, MultiModalityRMSNorm):
+                mod.weight.zero_()
+
+    # Synthesize a pre-quantized FP8 block-128 checkpoint state dict from bf16_model.
+    fp8_ckpt: list[tuple[str, torch.Tensor]] = []
+    for name, tensor in bf16_model.state_dict().items():
+        is_moe_3d = tensor.ndim == 3 and ".moe_mlp.W_" in name
+        is_gl_2d = (
+            tensor.ndim == 2
+            and name.startswith("block.layers.")
+            and name.endswith(".weight")
+            and not name.endswith(".linear_g.weight")
+            and "norm" not in name
+            and tensor.shape[0] % 128 == 0
+            and tensor.shape[1] % 128 == 0
+        )
+        if is_moe_3d or is_gl_2d:
+            wq, ws = _quantize_weight_block128(tensor)
+            fp8_ckpt.append((name, wq))
+            fp8_ckpt.append((f"{name}_scale_inv", ws))
+        else:
+            fp8_ckpt.append((name, tensor.clone()))
+
+    packed = torch.randn(6, 16, dtype=torch.bfloat16)
+    coords = torch.ones(6, 9, dtype=torch.float32)
+    modalities = torch.tensor(
+        [Modality.VIDEO, Modality.VIDEO, Modality.AUDIO, Modality.AUDIO, Modality.TEXT, Modality.TEXT]
+    )
+    cu = torch.tensor([0, 6], dtype=torch.int32)
+    varlen = VarlenHandler(cu, cu, 6, 6)
+
+    with torch.inference_mode():
+        ref_out = bf16_model(packed, coords, modalities, varlen)
+
+    # Option 1: FP8 MoE + FP8 GroupedLinear.
+    opt1_cfg = Magi2Fp8Block128Config(
+        enabled=True,
+        quantize_moe=True,
+        checkpoint_has_fp8_grouped_linear=True,
+        runtime_fp8_grouped_linear=True,
+    )
+    opt1_model = Magi2PreviewTransformer(_fp8_tiny_preview_config(opt1_cfg))
+    loaded_opt1 = opt1_model.load_weights(fp8_ckpt)
+    assert set(opt1_model.state_dict()) == loaded_opt1
+    assert opt1_model.block.layers[0].attention.linear_qkv.weight.dtype == torch.float8_e4m3fn
+    assert opt1_model.block.layers[0].attention.linear_g.weight.dtype == torch.bfloat16
+    assert opt1_model.block.layers[1].mlp.moe_mlp.W_gate.dtype == torch.float8_e4m3fn
+
+    with torch.inference_mode():
+        out_opt1 = opt1_model(packed, coords, modalities, varlen)
+
+    # Option 2 (MAGI2_FP8_GROUPED_LINEAR=0): FP8 MoE + load-time BF16 dequantized GroupedLinear.
+    opt2_cfg = replace(opt1_cfg, runtime_fp8_grouped_linear=False)
+    opt2_model = Magi2PreviewTransformer(_fp8_tiny_preview_config(opt2_cfg))
+    loaded_opt2 = opt2_model.load_weights(list(reversed(fp8_ckpt)))  # reverse order exercises scale-before-weight too!
+    assert set(opt2_model.state_dict()) == loaded_opt2
+    assert opt2_model.block.layers[0].attention.linear_qkv.weight.dtype == torch.bfloat16
+    assert opt2_model.block.layers[0].attention.linear_qkv.weight_scale_inv is None
+    assert opt2_model.block.layers[1].mlp.moe_mlp.W_gate.dtype == torch.float8_e4m3fn
+
+    with torch.inference_mode():
+        out_opt2 = opt2_model(packed, coords, modalities, varlen)
+
+    assert not torch.isnan(out_opt1).any()
+    assert not torch.isnan(out_opt2).any()
+    assert _rel_l1(out_opt1, ref_out) < 0.08
+    assert _rel_l1(out_opt2, ref_out) < 0.08
+
+
+def test_accelerator_fp8_grouped_linear_and_moe_kernels():
+    device = _accelerator_device()
+    if device is None:
+        pytest.skip("requires MUSA or CUDA accelerator")
+
+    torch.manual_seed(123)
+    # 1. Magi2GroupedLinear GPU kernel + .to('cpu')->.to(device) + torch.compile(fullgraph=True).
+    w_bf16 = torch.randn(3 * 256, 256, dtype=torch.bfloat16) * 0.4
+    wq, ws = _quantize_weight_block128(w_bf16)
+
+    cpu_ref_layer = Magi2GroupedLinear(256, 256, num_experts=3, bias=False, dtype=torch.bfloat16, fp8_block128=True)
+    with torch.no_grad():
+        cpu_ref_layer.weight.view(torch.uint8).copy_(wq.view(torch.uint8))
+        cpu_ref_layer.weight_scale_inv.copy_(ws)
+
+    modalities_cpu = torch.tensor([0] * 16 + [1] * 8 + [2] * 8)
+    x_cpu = torch.randn(32, 256, dtype=torch.bfloat16)
+    ref_linear = cpu_ref_layer(x_cpu, ModalityDispatcher(modalities_cpu, 3))
+
+    gpu_layer = cpu_ref_layer.to(device)
+    gpu_layer = gpu_layer.to("cpu").to(device)
+    x_gpu = x_cpu.to(device)
+    disp_gpu = ModalityDispatcher(modalities_cpu.to(device), 3)
+    out_eager = gpu_layer(x_gpu, disp_gpu)
+    assert _rel_l1(out_eager.cpu(), ref_linear) < 0.01
+
+    compiled_fn = torch.compile(lambda inp: gpu_layer(inp, disp_gpu), fullgraph=True, dynamic=False)
+    out_compiled = compiled_fn(x_gpu)
+    torch.testing.assert_close(out_compiled, out_eager, rtol=1e-3, atol=1e-3)
+
+    # 2. Magi2MultiHeadMoE zero-duplicate FP8 owned layout + Triton/DeepGEMM vs Torch FP8 oracle.
+    moe_cfg = Magi2MultiHeadMoEConfig(
+        num_experts=8,
+        top_k=2,
+        d_head=256,
+        num_heads=3,
+        d_expert=256,
+        params_dtype=torch.bfloat16,
+        fp8_block128=True,
+    )
+    moe = CudaMagi2MultiHeadMoE(moe_cfg, ep_group=Magi2ParallelGroup(None, 1, 0))
+    total_e = moe.local_flatten_num_experts
+    wg_q, wg_s = _quantize_weight_block128(torch.randn(total_e, 256, 256, dtype=torch.bfloat16) * 0.25)
+    wu_q, wu_s = _quantize_weight_block128(torch.randn(total_e, 256, 256, dtype=torch.bfloat16) * 0.25)
+    wd_q, wd_s = _quantize_weight_block128(torch.randn(total_e, 256, 256, dtype=torch.bfloat16) * 0.25)
+    with torch.no_grad():
+        moe.gate.normal_(0, 0.2)
+        moe.router.expert_bias.zero_()
+        moe.router.expert_bias_ema.zero_()
+        moe.W_gate.view(torch.uint8).copy_(wg_q.view(torch.uint8))
+        moe.W_up.view(torch.uint8).copy_(wu_q.view(torch.uint8))
+        moe.W_down.view(torch.uint8).copy_(wd_q.view(torch.uint8))
+        moe.W_gate_scale_inv.copy_(wg_s)
+        moe.W_up_scale_inv.copy_(wu_s)
+        moe.W_down_scale_inv.copy_(wd_s)
+
+    moe = moe.to(device)
+    moe.prepare_fp8_owned_layout()
+    banks = moe._get_owned_fp8_banks()
+    assert banks is not None
+    packed_w13, packed_w13_s, w2_nt, w2_nt_s = banks
+    assert moe.W_gate.untyped_storage().data_ptr() == moe.W_up.untyped_storage().data_ptr()
+    assert packed_w13.untyped_storage().nbytes() == moe.W_gate.numel() + moe.W_up.numel()
+    assert w2_nt.untyped_storage().nbytes() == moe.W_down.numel()
+
+    # Round-trip .to("cpu") -> .to(device) drops host bank and rebuilds device bank cleanly.
+    moe = moe.to("cpu")
+    assert moe._owned_fp8_w13 is None
+    moe = moe.to(device)
+    banks = moe._get_owned_fp8_banks()
+    assert banks is not None
+    packed_w13, packed_w13_s, w2_nt, w2_nt_s = banks
+
+    x_heads = torch.randn(48, 3, 256, device=device, dtype=torch.bfloat16)
+    probs, indices = moe._route(x_heads)
+    gather_ids, sorted_probs, offsets = global_sort_routes(probs, indices, moe.num_experts)
+    ref_moe = torch_fp8_mh_moe_forward(
+        x_heads,
+        gather_ids,
+        sorted_probs,
+        offsets,
+        moe.W_gate,
+        moe.W_gate_scale_inv,
+        moe.W_up,
+        moe.W_up_scale_inv,
+        moe.W_down,
+        moe.W_down_scale_inv,
+        swiglu7_pair,
+    )
+    out_triton = fp8_triton_moe_forward(
+        x_heads,
+        probs,
+        indices,
+        packed_w13,
+        packed_w13_s,
+        w2_nt,
+        w2_nt_s,
+        _align_bf16_routes,
+        moe._get_bf16_route_buffers(x_heads.shape[0] * 3 * 2, device),
+    )
+    assert _rel_l1(out_triton, ref_moe) < 0.015
+
+    if device.type == "musa":
+        out_deepgemm = fp8_deepgemm_moe_forward(
+            x_heads,
+            probs,
+            indices,
+            packed_w13,
+            packed_w13_s,
+            w2_nt,
+            w2_nt_s,
+            swiglu7_pair,
+        )
+        assert _rel_l1(out_deepgemm, ref_moe) < 0.015

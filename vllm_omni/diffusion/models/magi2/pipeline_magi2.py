@@ -24,6 +24,7 @@ import threading
 import time
 from collections.abc import Iterable, Mapping
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -64,6 +65,7 @@ from .configuration_magi2 import (
     MAGI2_GENERATION_CONFIG,
     MAGI2_PREVIEW_CONFIG,
 )
+from .fp8_block128 import Magi2Fp8Block128Config, resolve_magi2_fp8_config
 from .parallel import get_magi2_replica_group, validate_magi2_expert_parallel
 from .preview_data_proxy import Magi2DataProxy
 from .sampler_magi2 import (
@@ -246,7 +248,21 @@ def _resolve_checkpoint_root(model: str, revision: str | None) -> str:
     return str(root)
 
 
-def _validate_native_topology(od_config: OmniDiffusionConfig) -> None:
+def _peek_local_fp8_config(od_config: OmniDiffusionConfig) -> Magi2Fp8Block128Config | None:
+    model_str = getattr(od_config, "model", None)
+    if not model_str:
+        return None
+    candidate = Path(str(model_str))
+    if candidate.is_dir():
+        return resolve_magi2_fp8_config(candidate, od_config)
+    return None
+
+
+def _validate_native_topology(
+    od_config: OmniDiffusionConfig,
+    *,
+    fp8_config: Magi2Fp8Block128Config | None = None,
+) -> None:
     parallel = od_config.parallel_config
     validate_magi2_expert_parallel(parallel)
     unsupported: list[str] = []
@@ -258,8 +274,21 @@ def _validate_native_topology(od_config: OmniDiffusionConfig) -> None:
         value = getattr(parallel, name, 1)
         if value not in (None, 1):
             unsupported.append(f"{name}={value}")
+    resolved_fp8 = fp8_config if fp8_config is not None else _peek_local_fp8_config(od_config)
+    qname = None
     if od_config.quantization_config is not None:
-        unsupported.append("quantization")
+        qname = getattr(od_config.quantization_config, "get_name", lambda: None)()
+        if qname is None:
+            qname = str(od_config.quantization_config)
+    fp8_enabled = bool(
+        (resolved_fp8 is not None and resolved_fp8.enabled)
+        or (resolved_fp8 is None and qname in ("fp8", "fp8_block128"))
+    )
+    if od_config.quantization_config is not None and not fp8_enabled:
+        if qname not in ("fp8", "fp8_block128"):
+            unsupported.append(f"quantization={qname}")
+        else:
+            unsupported.append("quantization=fp8 (requires pre-quantized FP8 block-128 checkpoint)")
     if unsupported:
         raise ValueError(
             "MAGI-2 Preview uses Ulysses sequence parallelism and MoE-head "
@@ -359,7 +388,8 @@ def _validate_native_topology(od_config: OmniDiffusionConfig) -> None:
         )
     )
     supported_single_worker = layerwise_offload and configured_world_size == 1
-    if configured_world_size not in {4, 8} and not supported_single_worker and not allow_unsupported:
+    supported_worlds = {2, 4, 8} if fp8_enabled else {4, 8}
+    if configured_world_size not in supported_worlds and not supported_single_worker and not allow_unsupported:
         raise ValueError(
             "MAGI-2 Preview is qualified for one worker with ordinary layerwise "
             "offload, or four/eight workers; got "
@@ -559,6 +589,8 @@ class Magi2Pipeline(
             str(od_config.model),
             od_config.revision,
         )
+        self.fp8_config = resolve_magi2_fp8_config(self.checkpoint_root, od_config)
+        _validate_native_topology(od_config, fp8_config=self.fp8_config)
         self.deterministic = _env_flag(
             _config_value(
                 od_config,
@@ -588,7 +620,14 @@ class Magi2Pipeline(
         # an in-tree implementation; there is no dynamic remote-code import.
         from .modeling_magi2 import Magi2PreviewTransformer
 
-        MAGI2_PREVIEW_CONFIG.validate()
+        preview_config = replace(MAGI2_PREVIEW_CONFIG, fp8_config=self.fp8_config)
+        preview_config.validate()
+        if self.fp8_config.enabled:
+            logger.info(
+                "MAGI-2 Preview W8A8 FP8 block-128 active (MoE=%s, GroupedLinear=%s).",
+                self.fp8_config.quantize_moe,
+                self.fp8_config.runtime_fp8_grouped_linear,
+            )
         resolved_offload = resolve_offload(od_config)
         mmap_dlo = (
             resolved_offload.strategy is OffloadStrategy.DISTRIBUTED_LAYER_WISE
@@ -599,13 +638,13 @@ class Magi2Pipeline(
             # only this rank's orthogonal DP shard.  Constructing the 212-GiB
             # Preview transformer on CPU first would defeat that memory model.
             with torch.device("meta"):
-                self.transformer = Magi2PreviewTransformer(MAGI2_PREVIEW_CONFIG)
+                self.transformer = Magi2PreviewTransformer(preview_config)
             # The mmap path is inference-only. Removing autograd ownership here
             # lets the shared DLO backend shard views without a MAGI-specific
             # detach branch.
             self.transformer.requires_grad_(False)
         else:
-            self.transformer = Magi2PreviewTransformer(MAGI2_PREVIEW_CONFIG)
+            self.transformer = Magi2PreviewTransformer(preview_config)
         self.data_proxy = Magi2DataProxy()
         self.sampler = Magi2PreviewSampler(
             self.transformer,
@@ -714,12 +753,21 @@ class Magi2Pipeline(
                 "MAGI-2 compiles the transformer regions itself; diffusion_compile_granularity=%r is ignored.",
                 granularity,
             )
+        dynamic = self.od_config.diffusion_compile_dynamic
+        if dynamic and current_omni_platform.is_musa():
+            logger.info("MAGI-2 on MUSA compiles its transformer regions with static shapes.")
+            dynamic = False
+        if not dynamic:
+            import torch._dynamo.config as dynamo_config
+
+            dynamo_config.recompile_limit = max(dynamo_config.recompile_limit, 192)
+            dynamo_config.accumulated_recompile_limit = max(dynamo_config.accumulated_recompile_limit, 192)
 
         # The mHC connections chain bf16 ops that eager rounds after every op.
         # Emulating those casts keeps the compiled rounding boundaries equal.
         self.transformer.compile_regions(
             fullgraph=True,
-            dynamic=self.od_config.diffusion_compile_dynamic,
+            dynamic=dynamic,
             options={"emulate_precision_casts": True},
         )
 

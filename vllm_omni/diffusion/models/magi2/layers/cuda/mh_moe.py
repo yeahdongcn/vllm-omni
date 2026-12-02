@@ -14,12 +14,20 @@ from vllm.triton_utils import HAS_TRITON, tl, triton
 
 from vllm_omni.platforms import current_omni_platform
 
+from ...fp8_block128 import (
+    copy_fp8_bytes_,
+    empty_fp8_like_shape,
+    fp8_deepgemm_moe_forward,
+    fp8_triton_moe_forward,
+    torch_fp8_mh_moe_forward,
+)
 from ...parallel import Magi2ParallelGroup
 from ..native.mh_moe import Magi2MultiHeadMoE as NativeMagi2MultiHeadMoE
 from ..native.mh_moe import (
     Magi2MultiHeadMoEConfig,
     RoutingScore,
     _reference_topk_probs_and_indices,
+    swiglu7_pair,
     torch_mh_moe_forward,
 )
 from .fused_moe_kernels import (
@@ -444,12 +452,44 @@ class BF16Magi2MultiHeadMoE(NativeMagi2MultiHeadMoE):
         # ``_apply`` performs, so a device move can rebuild the bank.
         self._owned_w13: torch.Tensor | None = None
         self._owns_fused_layout = False
+        self._owned_fp8_w13: torch.Tensor | None = None
+        self._packed_fp8_w13_scale: torch.Tensor | None = None
+        self._owned_fp8_w2_nt: torch.Tensor | None = None
+        self._fp8_w2_nt_scale: torch.Tensor | None = None
+        self._owns_fp8_layout = False
 
     def _apply(self, fn, recurse: bool = True):
         # Do not migrate an extra full-size derived weight bank on .to().
         self._bf16_packed_w13 = None
         self._bf16_packed_w13_key = None
         self._bf16_route_buffers = None
+        if self.fp8_block128:
+            self._owned_fp8_w13 = None
+            self._packed_fp8_w13_scale = None
+            self._owned_fp8_w2_nt = None
+            self._fp8_w2_nt_scale = None
+            if not self.W_gate.is_meta:
+                for param in (self.W_gate, self.W_up, self.W_down):
+                    moved_u8 = fn(param.data.view(torch.uint8).contiguous())
+                    param.data = moved_u8.view(torch.float8_e4m3fn)
+                for sparam in (
+                    self.W_gate_scale_inv,
+                    self.W_up_scale_inv,
+                    self.W_down_scale_inv,
+                ):
+                    if sparam is not None:
+                        moved_s = fn(sparam.data)
+                        sparam.data = moved_s if moved_s.dtype == torch.float32 else moved_s.to(torch.float32)
+                for sparam in (
+                    self.gate,
+                    self.router.expert_bias,
+                    self.router.expert_bias_ema,
+                ):
+                    if sparam is not None:
+                        sparam.data = fn(sparam.data)
+                if self._owns_fp8_layout and self.W_gate.device.type not in ("cpu", "meta"):
+                    self.prepare_fp8_owned_layout()
+                return self
         # Detach the bank while the parameters move, then re-attach it and let
         # ``_get_owned_w13`` decide: it survives a move that leaves the aliases
         # alone, and is rebuilt below for modules that own the layout.
@@ -464,6 +504,124 @@ class BF16Magi2MultiHeadMoE(NativeMagi2MultiHeadMoE):
             # prompt encoding, so this is the routine path, not an edge case.
             self.prepare_owned_layout()
         return applied
+
+    def _get_owned_fp8_banks(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None:
+        packed_w13 = self._owned_fp8_w13
+        packed_w13_s = self._packed_fp8_w13_scale
+        w2_nt = self._owned_fp8_w2_nt
+        w2_nt_s = self._fp8_w2_nt_scale
+        if packed_w13 is None or packed_w13_s is None or w2_nt is None or w2_nt_s is None:
+            return None
+        expected_w13_stride = (2 * self.d_expert * self.d_head, 1, self.d_head)
+        expected_w2_stride = (self.d_expert * self.d_head, 1, self.d_expert)
+        if (
+            packed_w13.device != self.W_gate.device
+            or w2_nt.device != self.W_down.device
+            or self.W_gate.data_ptr() != packed_w13.data_ptr()
+            or self.W_up.data_ptr() != packed_w13.data_ptr() + self.d_expert * self.d_head
+            or self.W_down.data_ptr() != w2_nt.data_ptr()
+            or self.W_gate.stride() != expected_w13_stride
+            or self.W_up.stride() != expected_w13_stride
+            or self.W_down.stride() != expected_w2_stride
+        ):
+            self._owned_fp8_w13 = None
+            self._packed_fp8_w13_scale = None
+            self._owned_fp8_w2_nt = None
+            self._fp8_w2_nt_scale = None
+            return None
+        return packed_w13, packed_w13_s, w2_nt, w2_nt_s
+
+    def prepare_fp8_owned_layout(self) -> None:
+        """Own half-concatenated ``[W_gate^T; W_up^T]`` and ``W_down^T`` FP8 banks with zero duplicate storage."""
+
+        if not self.fp8_block128 or self.W_gate.device.type in ("cpu", "meta"):
+            return
+        if self._get_owned_fp8_banks() is not None:
+            return
+        assert self.W_gate_scale_inv is not None
+        assert self.W_up_scale_inv is not None
+        assert self.W_down_scale_inv is not None
+        device = self.W_gate.device
+        e = self.local_flatten_num_experts
+        packed_w13 = empty_fp8_like_shape((e, 2 * self.d_expert, self.d_head), device=device)
+        views_u8 = packed_w13.view(torch.uint8).view(e, 2, self.d_expert, self.d_head)
+        gate_u8 = views_u8[:, 0].transpose(1, 2)
+        up_u8 = views_u8[:, 1].transpose(1, 2)
+        with torch.no_grad():
+            copy_fp8_bytes_(gate_u8.view(torch.float8_e4m3fn), self.W_gate)
+            copy_fp8_bytes_(up_u8.view(torch.float8_e4m3fn), self.W_up)
+        self.W_gate.data = gate_u8.view(torch.float8_e4m3fn)
+        self.W_up.data = up_u8.view(torch.float8_e4m3fn)
+
+        w2_nt = empty_fp8_like_shape((e, self.d_head, self.d_expert), device=device)
+        w2_view_u8 = w2_nt.view(torch.uint8).transpose(1, 2)
+        with torch.no_grad():
+            copy_fp8_bytes_(w2_view_u8.view(torch.float8_e4m3fn), self.W_down)
+        self.W_down.data = w2_view_u8.view(torch.float8_e4m3fn)
+
+        self._owned_fp8_w13 = packed_w13
+        self._packed_fp8_w13_scale = torch.cat(
+            (self.W_gate_scale_inv.transpose(1, 2), self.W_up_scale_inv.transpose(1, 2)),
+            dim=1,
+        ).contiguous()
+        self._owned_fp8_w2_nt = w2_nt
+        self._fp8_w2_nt_scale = self.W_down_scale_inv.transpose(1, 2).contiguous()
+        self._owns_fp8_layout = True
+
+    def _run_fp8_moe_local_forward(self, x_heads: torch.Tensor) -> torch.Tensor:
+        probabilities, indices = self._route(x_heads)
+        backend = (os.environ.get("MAGI2_FP8_MOE_BACKEND") or "auto").strip().lower()
+        deterministic = os.environ.get("MAGI2_DETERMINISTIC", "0") == "1"
+        if (
+            x_heads.device.type in ("cuda", "musa")
+            and x_heads.dtype in (torch.bfloat16, torch.float16)
+            and not deterministic
+            and backend != "torch"
+            and not torch.compiler.is_compiling()
+        ):
+            self.prepare_fp8_owned_layout()
+            banks = self._get_owned_fp8_banks()
+            if banks is not None:
+                packed_w13, packed_w13_s, w2_nt, w2_nt_s = banks
+                if backend == "deepgemm":
+                    return fp8_deepgemm_moe_forward(
+                        x_heads,
+                        probabilities,
+                        indices,
+                        packed_w13,
+                        packed_w13_s,
+                        w2_nt,
+                        w2_nt_s,
+                        swiglu7_pair,
+                    )
+                return fp8_triton_moe_forward(
+                    x_heads,
+                    probabilities,
+                    indices,
+                    packed_w13,
+                    packed_w13_s,
+                    w2_nt,
+                    w2_nt_s,
+                    _align_bf16_routes,
+                    self._get_bf16_route_buffers(x_heads.shape[0] * self.local_num_heads * self.top_k, x_heads.device),
+                )
+        gather_ids, sorted_probs, offsets = global_sort_routes(probabilities, indices, self.num_experts)
+        assert self.W_gate_scale_inv is not None
+        assert self.W_up_scale_inv is not None
+        assert self.W_down_scale_inv is not None
+        return torch_fp8_mh_moe_forward(
+            x_heads,
+            gather_ids,
+            sorted_probs,
+            offsets,
+            self.W_gate,
+            self.W_gate_scale_inv,
+            self.W_up,
+            self.W_up_scale_inv,
+            self.W_down,
+            self.W_down_scale_inv,
+            swiglu7_pair,
+        )
 
     def _get_bf16_packed_w13(self) -> torch.Tensor:
         # When gate/up already live inside one packed bank, that bank *is* the
@@ -560,8 +718,11 @@ class BF16Magi2MultiHeadMoE(NativeMagi2MultiHeadMoE):
         self._owns_fused_layout = True
 
     def prepare_bf16_weights(self) -> None:
-        """Materialize derived BF16 weights outside the inference hot path."""
+        """Materialize derived BF16 or FP8 weights outside the inference hot path."""
 
+        if self.fp8_block128:
+            self.prepare_fp8_owned_layout()
+            return
         # Reload may mutate inference tensors without a version counter.
         self._bf16_packed_w13 = None
         self._bf16_packed_w13_key = None
@@ -585,6 +746,8 @@ class Magi2MultiHeadMoE(BF16Magi2MultiHeadMoE):
     _compute_topk_probs_and_indices = staticmethod(compute_topk_probs_and_indices)
 
     def _local_forward(self, x_heads: torch.Tensor) -> torch.Tensor:
+        if self.fp8_block128:
+            return self._run_fp8_moe_local_forward(x_heads)
         probabilities, indices = self._route(x_heads)
         if (
             x_heads.device.type == "cuda"
