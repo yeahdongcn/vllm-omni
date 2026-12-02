@@ -832,7 +832,10 @@ class Magi2PreviewTransformer(nn.Module):
 
     def compile_regions(self, **compile_kwargs: Any) -> None:
         """Compile the dense compute between the eager attention and MoE kernels."""
+        from .magi_compile_integration import maybe_compile_magi2_transformer
 
+        if maybe_compile_magi2_transformer(self, **compile_kwargs):
+            return
         self.pre_adapter.forward = torch.compile(self.pre_adapter.forward, **compile_kwargs)
         self.post_adapter.forward = torch.compile(self.post_adapter.forward, **compile_kwargs)
         for layer in self.block.layers:
