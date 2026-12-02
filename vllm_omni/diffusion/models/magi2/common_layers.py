@@ -119,10 +119,15 @@ class Magi2GroupedLinear(nn.Module):
                 raise ValueError(f"row-parallel input {in_features} must divide TP={self.tp_group.world_size}")
             self.local_in_features = in_features // self.tp_group.world_size
 
+        splits_block_aligned = all(
+            (split // self.tp_group.world_size) % FP8_BLOCK_SIZE == 0
+            for split in (self.qkv_splits or (self.out_features,))
+        )
         self.fp8_block128 = bool(
             fp8_block128
             and self.local_out_features % FP8_BLOCK_SIZE == 0
             and self.local_in_features % FP8_BLOCK_SIZE == 0
+            and (self.parallel_mode != "column" or splits_block_aligned)
         )
         if self.fp8_block128:
             self.weight = nn.Parameter(
@@ -168,10 +173,8 @@ class Magi2GroupedLinear(nn.Module):
             moved_u8 = fn(self.weight.data.view(torch.uint8))
             self.weight.data = moved_u8.view(torch.float8_e4m3fn)
             if self.weight_scale_inv is not None:
-                moved_scale = fn(self.weight_scale_inv.data)
-                self.weight_scale_inv.data = (
-                    moved_scale if moved_scale.dtype == torch.float32 else moved_scale.to(torch.float32)
-                )
+                moved_s_i32 = fn(self.weight_scale_inv.data.view(torch.int32))
+                self.weight_scale_inv.data = moved_s_i32.view(torch.float32)
             if self.bias is not None:
                 self.bias.data = fn(self.bias.data)
             return self

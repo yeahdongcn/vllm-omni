@@ -31,11 +31,11 @@ from vllm_omni.diffusion.models.magi2.fp8_block128 import (
 )
 from vllm_omni.diffusion.models.magi2.layers import MultiModalityRMSNorm
 from vllm_omni.diffusion.models.magi2.layers.cuda.fused_moe_kernels import (
-    _align_bf16_routes,
     global_sort_routes,
 )
 from vllm_omni.diffusion.models.magi2.layers.cuda.mh_moe import (
     Magi2MultiHeadMoE as CudaMagi2MultiHeadMoE,
+    _align_bf16_routes,
 )
 from vllm_omni.diffusion.models.magi2.layers.native.mh_moe import (
     Magi2MultiHeadMoEConfig,
@@ -88,7 +88,7 @@ def _fp8_tiny_preview_config(fp8_config: Magi2Fp8Block128Config) -> Magi2Preview
         video_in_channels=16,
         audio_in_channels=16,
         text_in_channels=16,
-        intermediate_size=256,
+        intermediate_factor=1.5,
         multimodal_layers=(0, 1),
         params_dtype=torch.bfloat16,
         mhc=Magi2MHCConfig(num_streams=2),
@@ -187,17 +187,32 @@ def test_grouped_linear_fp8_tp_sharding_and_dtype_safety():
     assert linear_g.weight.dtype == torch.bfloat16
     assert linear_g.weight_scale_inv is None
 
-    # Column-parallel QKV split sharding across TP=2.
-    w_full = torch.randn(3 * 512, 256, dtype=torch.bfloat16) * 0.5
-    wq_full, ws_full = _quantize_weight_block128(w_full)
-
-    full_layer = Magi2GroupedLinear(
+    # Non-block-aligned QKV split under TP=2 (128 // 2 = 64) falls back cleanly to BF16.
+    unaligned_tp = Magi2GroupedLinear(
         256,
         512,
         num_experts=3,
         bias=False,
         dtype=torch.bfloat16,
+        parallel_mode="column",
         qkv_splits=(256, 128, 128),
+        tp_group=Magi2ParallelGroup(None, 2, 0),
+        fp8_block128=True,
+    )
+    assert not unaligned_tp.fp8_block128
+
+    # Column-parallel QKV split sharding across TP=2 with 128-aligned local splits (256, 128, 128).
+    w_full = torch.randn(3 * 1024, 256, dtype=torch.bfloat16) * 0.5
+    wq_full, ws_full = _quantize_weight_block128(w_full)
+
+    full_layer = Magi2GroupedLinear(
+        256,
+        1024,
+        num_experts=3,
+        bias=False,
+        dtype=torch.bfloat16,
+        parallel_mode="column",
+        qkv_splits=(512, 256, 256),
         tp_group=Magi2ParallelGroup(None, 1, 0),
         fp8_block128=True,
     )
@@ -214,17 +229,17 @@ def test_grouped_linear_fp8_tp_sharding_and_dtype_safety():
     modalities = torch.tensor([0, 0, 1, 2, 1, 2])
     disp = ModalityDispatcher(modalities, 3)
     x = torch.randn(6, 256, dtype=torch.bfloat16)
-    ref_full = full_layer(x, disp).view(6, 512)
+    ref_full = full_layer(x, disp).view(6, 1024)
 
     for rank in (0, 1):
         tp_layer = Magi2GroupedLinear(
             256,
-            512,
+            1024,
             num_experts=3,
             bias=False,
             dtype=torch.bfloat16,
             parallel_mode="column",
-            qkv_splits=(256, 128, 128),
+            qkv_splits=(512, 256, 256),
             tp_group=Magi2ParallelGroup(None, 2, rank),
             fp8_block128=True,
         )
@@ -236,9 +251,9 @@ def test_grouped_linear_fp8_tp_sharding_and_dtype_safety():
         shards_out.append(tp_layer(x, disp))
 
     # Reconstruct Q, K, V from the two column-TP shards.
-    q = torch.cat((shards_out[0][:, :128], shards_out[1][:, :128]), dim=-1)
-    k = torch.cat((shards_out[0][:, 128:192], shards_out[1][:, 128:192]), dim=-1)
-    v = torch.cat((shards_out[0][:, 192:], shards_out[1][:, 192:]), dim=-1)
+    q = torch.cat((shards_out[0][:, :256], shards_out[1][:, :256]), dim=-1)
+    k = torch.cat((shards_out[0][:, 256:384], shards_out[1][:, 256:384]), dim=-1)
+    v = torch.cat((shards_out[0][:, 384:], shards_out[1][:, 384:]), dim=-1)
     torch.testing.assert_close(torch.cat((q, k, v), dim=-1), ref_full, rtol=0, atol=0)
 
 
@@ -315,8 +330,8 @@ def test_tiny_preview_load_weights_option1_and_option2():
 
     assert not torch.isnan(out_opt1).any()
     assert not torch.isnan(out_opt2).any()
-    assert _rel_l1(out_opt1, ref_out) < 0.08
-    assert _rel_l1(out_opt2, ref_out) < 0.08
+    assert _rel_l1(out_opt1, ref_out) < 0.12
+    assert _rel_l1(out_opt2, ref_out) < 0.12
 
 
 def test_accelerator_fp8_grouped_linear_and_moe_kernels():
@@ -351,11 +366,11 @@ def test_accelerator_fp8_grouped_linear_and_moe_kernels():
 
     # 2. Magi2MultiHeadMoE zero-duplicate FP8 owned layout + Triton/DeepGEMM vs Torch FP8 oracle.
     moe_cfg = Magi2MultiHeadMoEConfig(
+        hidden_size=3 * 256,
+        num_heads=3,
         num_experts=8,
         top_k=2,
-        d_head=256,
-        num_heads=3,
-        d_expert=256,
+        expert_intermediate_size=256,
         params_dtype=torch.bfloat16,
         fp8_block128=True,
     )

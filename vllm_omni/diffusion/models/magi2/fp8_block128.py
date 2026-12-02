@@ -29,12 +29,7 @@ from vllm_omni.platforms import current_omni_platform
 try:
     from magi_compiler.api import magi_register_custom_op as _magi_register_custom_op
 except Exception:
-
-    def _magi_register_custom_op(*_args: Any, **_kwargs: Any):  # type: ignore[misc]
-        def _decorator(fn: Any) -> Any:
-            return fn
-
-        return _decorator
+    _magi_register_custom_op = None
 
 
 FP8_BLOCK_SIZE = 128
@@ -89,7 +84,7 @@ def resolve_magi2_fp8_config(
                 disk_cfg = json.load(fp)
         else:
             idx_path = Path(checkpoint_root) / "preview" / "model.safetensors.index.json"
-            if idx_path.is_file():
+            if idx_path.is_file() and idx_path.stat().st_size > 0:
                 with open(idx_path, encoding="utf-8") as fp:
                     meta = json.load(fp).get("metadata") or {}
                 raw_qcfg = meta.get("quantization_config")
@@ -229,9 +224,17 @@ def per_token_group_quant_fp8_128(
     return quantize_activation_per_token_group128_torch(x_2d, group_size=FP8_BLOCK_SIZE, eps=eps)
 
 
-@torch.library.custom_op("magi2::fp8_block128_linear", mutates_args=())
-@_magi_register_custom_op(is_compute_sensitive=True)
-def _fp8_block128_linear_op(
+def _fp8_block128_linear_op_fake(
+    x_2d: torch.Tensor,
+    weight_fp8: torch.Tensor,
+    weight_scale_inv: torch.Tensor,
+) -> torch.Tensor:
+    del weight_scale_inv
+    out_dtype = x_2d.dtype if x_2d.dtype in (torch.bfloat16, torch.float16, torch.float32) else torch.bfloat16
+    return x_2d.new_empty((x_2d.shape[0], weight_fp8.shape[0]), dtype=out_dtype)
+
+
+def _fp8_block128_linear_impl(
     x_2d: torch.Tensor,
     weight_fp8: torch.Tensor,
     weight_scale_inv: torch.Tensor,
@@ -277,15 +280,19 @@ def _fp8_block128_linear_op(
     return F.linear(x_deq, w_deq).to(out_dtype)
 
 
-@_fp8_block128_linear_op.register_fake
-def _fp8_block128_linear_op_fake(
-    x_2d: torch.Tensor,
-    weight_fp8: torch.Tensor,
-    weight_scale_inv: torch.Tensor,
-) -> torch.Tensor:
-    del weight_scale_inv
-    out_dtype = x_2d.dtype if x_2d.dtype in (torch.bfloat16, torch.float16, torch.float32) else torch.bfloat16
-    return x_2d.new_empty((x_2d.shape[0], weight_fp8.shape[0]), dtype=out_dtype)
+if _magi_register_custom_op is not None:
+    _fp8_block128_linear_op = _magi_register_custom_op(
+        name="magi2::fp8_block128_linear",
+        mutates_args=(),
+        infer_output_meta_fn=_fp8_block128_linear_op_fake,
+        is_compute_sensitive=True,
+    )(_fp8_block128_linear_impl)
+else:
+    _fp8_block128_linear_op = torch.library.custom_op(
+        "magi2::fp8_block128_linear",
+        mutates_args=(),
+    )(_fp8_block128_linear_impl)
+    _fp8_block128_linear_op.register_fake(_fp8_block128_linear_op_fake)
 
 
 def fp8_block128_linear(

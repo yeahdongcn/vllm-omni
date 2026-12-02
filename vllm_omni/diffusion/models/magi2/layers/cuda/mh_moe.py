@@ -476,16 +476,14 @@ class BF16Magi2MultiHeadMoE(NativeMagi2MultiHeadMoE):
                     self.W_gate_scale_inv,
                     self.W_up_scale_inv,
                     self.W_down_scale_inv,
-                ):
-                    if sparam is not None:
-                        moved_s = fn(sparam.data)
-                        sparam.data = moved_s if moved_s.dtype == torch.float32 else moved_s.to(torch.float32)
-                for sparam in (
                     self.gate,
                     self.router.expert_bias,
                     self.router.expert_bias_ema,
                 ):
-                    if sparam is not None:
+                    if sparam is not None and sparam.dtype == torch.float32:
+                        moved_i32 = fn(sparam.data.contiguous().view(torch.int32))
+                        sparam.data = moved_i32.view(torch.float32)
+                    elif sparam is not None:
                         sparam.data = fn(sparam.data)
                 if self._owns_fp8_layout and self.W_gate.device.type not in ("cpu", "meta"):
                     self.prepare_fp8_owned_layout()
