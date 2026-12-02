@@ -514,6 +514,16 @@ def _fused_moe_fp8_down_kernel(
     tl.store(c_ptrs, acc.to(compute_type), mask=token_mask[:, None] & (offs_cn[None, :] < N))
 
 
+def select_fp8_moe_block_m(num_routes: int, num_experts: int) -> int:
+    """Choose Triton route-alignment block_m to minimize sparse-expert padding on S5000."""
+
+    if current_omni_platform.is_musa():
+        avg_routes = num_routes / max(num_experts, 1)
+        if avg_routes <= 160.0:
+            return 64
+    return 128
+
+
 def fp8_triton_moe_forward(
     x_heads: torch.Tensor,
     probabilities: torch.Tensor,
@@ -524,6 +534,8 @@ def fp8_triton_moe_forward(
     w2_nt_scale: torch.Tensor,
     align_routes_fn: Any,
     route_buffers: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+    *,
+    block_m: int | None = None,
 ) -> torch.Tensor:
     """Run MAGI-2 Multi-Head MoE via W8A8 FP8 block-128 Triton grouped GEMMs."""
 
@@ -538,26 +550,38 @@ def fp8_triton_moe_forward(
     if num_tokens == 0:
         return torch.zeros_like(x_heads)
 
+    num_routes = num_tokens * num_heads * top_k
+    if block_m is None:
+        block_m = select_fp8_moe_block_m(num_routes, num_experts)
+
     experts_per_head = num_experts // num_heads
     head_offsets = torch.arange(0, num_experts, experts_per_head, device=x_heads.device, dtype=torch.int32)
     token_major_ids = indices.transpose(0, 1).to(torch.int32, memory_format=torch.contiguous_format)
     route_ids = (token_major_ids + head_offsets.view(1, num_heads, 1)).view(num_tokens * num_heads, top_k)
     route_weights = probabilities.transpose(0, 1).reshape(num_tokens * num_heads, top_k).contiguous()
-    sorted_ids, expert_ids, num_padded = align_routes_fn(route_ids, num_experts, 128, route_buffers)
+    sorted_ids, expert_ids, num_padded = align_routes_fn(route_ids, num_experts, block_m, route_buffers)
 
     hidden = x_heads.reshape(num_tokens * num_heads, hidden_size).contiguous()
     a1_fp8, a1_scale = per_token_group_quant_fp8_128(hidden)
 
     half_n = packed_w13.shape[1] // 2
-    num_routes = num_tokens * num_heads * top_k
     intermediate = torch.empty((num_routes, half_n), device=x_heads.device, dtype=x_heads.dtype)
 
-    block_m = 128
-    block_half_n = 64 if half_n >= 64 else triton.next_power_of_2(half_n)
-    block_n_down = 128 if hidden_size >= 128 else triton.next_power_of_2(hidden_size)
+    if current_omni_platform.is_musa():
+        block_half_n = (128 if block_m >= 128 else 64) if half_n >= 64 else triton.next_power_of_2(half_n)
+        block_n_down = (
+            (256 if (block_m >= 128 and hidden_size >= 256) else 128)
+            if hidden_size >= 128
+            else triton.next_power_of_2(hidden_size)
+        )
+        num_warps = 16
+        num_stages = 1
+    else:
+        block_half_n = 64 if half_n >= 64 else triton.next_power_of_2(half_n)
+        block_n_down = 128 if hidden_size >= 128 else triton.next_power_of_2(hidden_size)
+        num_warps = 4
+        num_stages = 2
     block_k = 128 if (hidden_size >= 128 and half_n >= 128) else 64
-    num_warps = 8 if current_omni_platform.is_musa() else 4
-    num_stages = 1 if current_omni_platform.is_musa() else 2
     compute_type = tl.bfloat16 if x_heads.dtype == torch.bfloat16 else tl.float16
 
     grid_w13 = (triton.cdiv(sorted_ids.shape[0], block_m) * triton.cdiv(half_n, block_half_n),)

@@ -19,6 +19,7 @@ from ...fp8_block128 import (
     empty_fp8_like_shape,
     fp8_deepgemm_moe_forward,
     fp8_triton_moe_forward,
+    select_fp8_moe_block_m,
     torch_fp8_mh_moe_forward,
 )
 from ...parallel import Magi2ParallelGroup
@@ -457,12 +458,14 @@ class BF16Magi2MultiHeadMoE(NativeMagi2MultiHeadMoE):
         self._owned_fp8_w2_nt: torch.Tensor | None = None
         self._fp8_w2_nt_scale: torch.Tensor | None = None
         self._owns_fp8_layout = False
+        self._fp8_route_buffers: tuple[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] | None = None
 
     def _apply(self, fn, recurse: bool = True):
         # Do not migrate an extra full-size derived weight bank on .to().
         self._bf16_packed_w13 = None
         self._bf16_packed_w13_key = None
         self._bf16_route_buffers = None
+        self._fp8_route_buffers = None
         if self.fp8_block128:
             self._owned_fp8_w13 = None
             self._packed_fp8_w13_scale = None
@@ -592,6 +595,8 @@ class BF16Magi2MultiHeadMoE(NativeMagi2MultiHeadMoE):
                         w2_nt_s,
                         swiglu7_pair,
                     )
+                route_count = x_heads.shape[0] * self.local_num_heads * self.top_k
+                block_m = select_fp8_moe_block_m(route_count, self.local_flatten_num_experts)
                 return fp8_triton_moe_forward(
                     x_heads,
                     probabilities,
@@ -601,7 +606,8 @@ class BF16Magi2MultiHeadMoE(NativeMagi2MultiHeadMoE):
                     w2_nt,
                     w2_nt_s,
                     _align_bf16_routes,
-                    self._get_bf16_route_buffers(x_heads.shape[0] * self.local_num_heads * self.top_k, x_heads.device),
+                    self._get_fp8_route_buffers(route_count, block_m, x_heads.device),
+                    block_m=block_m,
                 )
         gather_ids, sorted_probs, offsets = global_sort_routes(probabilities, indices, self.num_experts)
         assert self.W_gate_scale_inv is not None
@@ -728,6 +734,20 @@ class BF16Magi2MultiHeadMoE(NativeMagi2MultiHeadMoE):
         # layout the grouped GEMM reads, so it replaces the copying pack as well
         # as the separate gate and up banks.
         self.prepare_owned_layout()
+
+    def _get_fp8_route_buffers(self, route_count: int, block_m: int, device: torch.device):
+        cached = self._fp8_route_buffers
+        capacity = math.ceil((route_count + self.local_flatten_num_experts * (block_m - 1)) / block_m) * block_m
+        if (
+            cached is None
+            or cached[0] != block_m
+            or cached[1][0].numel() != capacity
+            or cached[1][0].device != device
+        ):
+            bufs = _allocate_bf16_route_buffers(route_count, self.local_flatten_num_experts, block_m, device)
+            self._fp8_route_buffers = (block_m, bufs)
+            return bufs
+        return cached[1]
 
     def _get_bf16_route_buffers(self, route_count: int, device: torch.device):
         buffers = self._bf16_route_buffers

@@ -423,7 +423,10 @@ def test_accelerator_fp8_grouped_linear_and_moe_kernels():
         moe.W_down_scale_inv,
         swiglu7_pair,
     )
-    out_triton = fp8_triton_moe_forward(
+    out_local = moe._local_forward(x_heads)
+    assert _rel_l1(out_local, ref_moe) < 0.015
+
+    out_triton_128 = fp8_triton_moe_forward(
         x_heads,
         probs,
         indices,
@@ -432,9 +435,10 @@ def test_accelerator_fp8_grouped_linear_and_moe_kernels():
         w2_nt,
         w2_nt_s,
         _align_bf16_routes,
-        moe._get_bf16_route_buffers(x_heads.shape[0] * 3 * 2, device),
+        moe._get_fp8_route_buffers(x_heads.shape[0] * 3 * 2, 128, device),
+        block_m=128,
     )
-    assert _rel_l1(out_triton, ref_moe) < 0.015
+    assert _rel_l1(out_triton_128, ref_moe) < 0.015
 
     if device.type == "musa":
         out_deepgemm = fp8_deepgemm_moe_forward(
