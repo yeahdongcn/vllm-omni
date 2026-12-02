@@ -543,6 +543,7 @@ def _fused_moe_fp8_gate_up_quant_kernel(
     stride_on,
     stride_osm,
     stride_osn,
+    group_n: tl.constexpr,
     group_k: tl.constexpr,
     BLOCK_SIZE_M: tl.constexpr,
     BLOCK_HALF_N: tl.constexpr,
@@ -582,8 +583,8 @@ def _fused_moe_fp8_gate_up_quant_kernel(
     wg_ptrs = w13_ptr + off_experts * stride_we + (offs_k[:, None] * stride_wk + offs_hn[None, :] * stride_wn)
     wu_ptrs = w13_ptr + off_experts * stride_we + (offs_k[:, None] * stride_wk + (half_N + offs_hn[None, :]) * stride_wn)
 
-    n_block_idx = (pid_n * BLOCK_HALF_N) // FP8_BLOCK_SIZE
-    up_n_block_idx = (half_N + pid_n * BLOCK_HALF_N) // FP8_BLOCK_SIZE
+    n_block_idx = (pid_n * BLOCK_HALF_N) // group_n
+    up_n_block_idx = (half_N + pid_n * BLOCK_HALF_N) // group_n
     wgs_base = w13_scale_ptr + off_experts * stride_wse + n_block_idx * stride_wsn
     wus_base = w13_scale_ptr + off_experts * stride_wse + up_n_block_idx * stride_wsn
 
@@ -734,6 +735,7 @@ def fp8_triton_moe_forward(
             a2_fp8.stride(1),
             a2_scale.stride(0),
             a2_scale.stride(1),
+            group_n=FP8_BLOCK_SIZE,
             group_k=FP8_BLOCK_SIZE,
             BLOCK_SIZE_M=block_m,
             BLOCK_HALF_N=block_half_n,
