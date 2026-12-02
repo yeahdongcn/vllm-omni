@@ -586,7 +586,7 @@ def _build_offloaded_layer_slice(
             if permute_io:
                 hidden_states = light.permute(hidden_states)
             for layer in self.layers:
-                hidden_states = layer(hidden_states, rope, None, light, [])
+                hidden_states = layer(hidden_states, rope, None, light, None)  # type: ignore[arg-type]
             return light.inverse_permute(hidden_states) if permute_io else hidden_states
 
         def forward(
