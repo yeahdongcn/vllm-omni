@@ -15,10 +15,14 @@ from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm_omni.platforms import current_omni_platform
 
 from ...fp8_block128 import (
+    can_route_topk_token_major_fused,
+    can_use_fp8_mubin_moe,
     copy_fp8_bytes_,
     empty_fp8_like_shape,
     fp8_deepgemm_moe_forward,
+    fp8_mubin_moe_forward,
     fp8_triton_moe_forward,
+    route_topk_token_major_fused,
     select_fp8_moe_block_m,
     torch_fp8_mh_moe_forward,
 )
@@ -459,6 +463,7 @@ class BF16Magi2MultiHeadMoE(NativeMagi2MultiHeadMoE):
         self._fp8_w2_nt_scale: torch.Tensor | None = None
         self._owns_fp8_layout = False
         self._fp8_route_buffers: tuple[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] | None = None
+        self._fp8_mubin_buffers: tuple[torch.Tensor, torch.Tensor] | None = None
 
     def _apply(self, fn, recurse: bool = True):
         # Do not migrate an extra full-size derived weight bank on .to().
@@ -466,6 +471,7 @@ class BF16Magi2MultiHeadMoE(NativeMagi2MultiHeadMoE):
         self._bf16_packed_w13_key = None
         self._bf16_route_buffers = None
         self._fp8_route_buffers = None
+        self._fp8_mubin_buffers = None
         if self.fp8_block128:
             self._owned_fp8_w13 = None
             self._packed_fp8_w13_scale = None
@@ -569,8 +575,44 @@ class BF16Magi2MultiHeadMoE(NativeMagi2MultiHeadMoE):
         self._fp8_w2_nt_scale = self.W_down_scale_inv.transpose(1, 2).contiguous()
         self._owns_fp8_layout = True
 
-    def _run_fp8_moe_local_forward(self, x_heads: torch.Tensor) -> torch.Tensor:
+    def _get_fp8_mubin_buffers(self, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+        bufs = self._fp8_mubin_buffers
+        e = self.local_flatten_num_experts
+        if bufs is None or bufs[0].numel() != e or bufs[0].device != device:
+            bufs = (
+                torch.empty((e,), device=device, dtype=torch.int32),
+                torch.empty((e,), device=device, dtype=torch.int32),
+            )
+            self._fp8_mubin_buffers = bufs
+        return bufs
+
+    def _route_token_major_fp8(self, x_heads: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        if x_heads.shape[0] > 0:
+            gate = self.gate.view(self.local_num_heads, self.num_experts, self.d_head).float()
+            x_route = x_heads.transpose(0, 1).to(torch.float32, memory_format=torch.contiguous_format)
+            logits = torch.einsum("hsd,hed->hse", x_route, gate)
+            if can_route_topk_token_major_fused(logits, self.top_k, self.config.score_func):
+                bias_source = (os.environ.get("MAGI2_ROUTER_BIAS_SOURCE") or "ema").strip().lower()
+                bias_tensor = self.router.expert_bias if bias_source == "main" else self.router.expert_bias_ema
+                bias = bias_tensor.view(self.local_num_heads, self.num_experts)
+                return route_topk_token_major_fused(
+                    logits,
+                    self.top_k,
+                    expert_bias=bias,
+                    route_norm=self.config.route_norm,
+                    route_scale=self.config.route_scale,
+                )
         probabilities, indices = self._route(x_heads)
+        num_tokens, num_heads, _ = x_heads.shape
+        head_offsets = torch.arange(
+            0, self.local_flatten_num_experts, self.num_experts, device=x_heads.device, dtype=torch.int32
+        )
+        token_major_ids = indices.transpose(0, 1).to(torch.int32, memory_format=torch.contiguous_format)
+        route_ids = (token_major_ids + head_offsets.view(1, num_heads, 1)).view(num_tokens * num_heads, self.top_k)
+        route_weights = probabilities.transpose(0, 1).reshape(num_tokens * num_heads, self.top_k).contiguous()
+        return route_weights, route_ids
+
+    def _run_fp8_moe_local_forward(self, x_heads: torch.Tensor) -> torch.Tensor:
         backend = (os.environ.get("MAGI2_FP8_MOE_BACKEND") or "auto").strip().lower()
         deterministic = os.environ.get("MAGI2_DETERMINISTIC", "0") == "1"
         if (
@@ -584,6 +626,19 @@ class BF16Magi2MultiHeadMoE(NativeMagi2MultiHeadMoE):
             banks = self._get_owned_fp8_banks()
             if banks is not None:
                 packed_w13, packed_w13_s, w2_nt, w2_nt_s = banks
+                if backend in ("auto", "mubin") and can_use_fp8_mubin_moe(x_heads, packed_w13):
+                    route_weights, route_ids = self._route_token_major_fp8(x_heads)
+                    return fp8_mubin_moe_forward(
+                        x_heads,
+                        route_weights,
+                        route_ids,
+                        packed_w13,
+                        packed_w13_s,
+                        w2_nt,
+                        w2_nt_s,
+                        self._get_fp8_mubin_buffers(x_heads.device),
+                    )
+                probabilities, indices = self._route(x_heads)
                 if backend == "deepgemm":
                     return fp8_deepgemm_moe_forward(
                         x_heads,
@@ -609,6 +664,7 @@ class BF16Magi2MultiHeadMoE(NativeMagi2MultiHeadMoE):
                     self._get_fp8_route_buffers(route_count, block_m, x_heads.device),
                     block_m=block_m,
                 )
+        probabilities, indices = self._route(x_heads)
         gather_ids, sorted_probs, offsets = global_sort_routes(probabilities, indices, self.num_experts)
         assert self.W_gate_scale_inv is not None
         assert self.W_up_scale_inv is not None
