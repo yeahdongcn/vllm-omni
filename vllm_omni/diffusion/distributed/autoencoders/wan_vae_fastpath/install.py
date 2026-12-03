@@ -101,6 +101,47 @@ def is_encoder_installed(vae: nn.Module) -> bool:
     return report is not None and report.installed
 
 
+MUSA_DECLINED_NORM_DTYPES = frozenset({torch.float32})
+
+
+def _musa_unsupported_reason(
+    device: torch.device,
+    family: fam.WanVaeFamily,
+    *,
+    encoder: bool,
+    spatial_shard: bool,
+    distributed: bool = False,
+) -> str | None:
+    """Report why MUSA declines this component, or ``None`` to install.
+
+    MUSA admits only the configuration measured there: the single-GPU decoder of a
+    single-frame Conv2d VAE. The Conv3d bias deferral, the temporal-cache assembly and the
+    encoder bindings have no MUSA bit-exactness evidence, and
+    :func:`forwards._may_defer_conv_bias` reasons about cuDNN and oneDNN, neither of which is
+    muDNN. ``fp32`` is excluded per call through
+    :attr:`forwards.FastPathConfig.declined_norm_dtypes`; see :data:`MUSA_DECLINED_NORM_DTYPES`.
+
+    ``distributed`` covers tile-parallel decode, which is multi-GPU without being a spatial
+    shard: the caller reads it from
+    :meth:`distributed_vae_executor.DistributedVaeMixin.is_distributed_enabled`, the same
+    predicate the decode itself fans out on, and the registry sets the parallel mode before it
+    installs the fast paths.
+
+    The parameter device decides here, so an installer called directly on host tensors behaves
+    the same on every platform. A VAE whose parameters are still on the host when the engine
+    installs is declined by :meth:`entry.WanFamilyVaeFastPath.install`, which has the platform.
+    """
+    if device.type != "musa":
+        return None
+    if encoder:
+        return "MUSA is validated for the decoder only"
+    if spatial_shard or distributed:
+        return "MUSA is validated for single-GPU decode only"
+    if family.causal_conv_kind != "conv2d_single_frame":
+        return f"MUSA is validated for single-frame Conv2d VAEs only, not {family.name}"
+    return None
+
+
 def _skip(level: str, reason: str) -> WanVaeFastPathReport:
     logger.info("Wan VAE fast path (%s) not installed: %s", level, reason)
     return WanVaeFastPathReport(level=level, installed=False, reason=reason)
@@ -188,6 +229,7 @@ def install_wan_vae_fastpath(vae: nn.Module, *, level: str = "lossless") -> WanV
         not spatial
         and isinstance(parallel_mode, str)
         and parallel_mode.startswith("spatial_shard")
+        and executor is not None
         and getattr(executor, "parallel_size", 1) > 1
         and (distributed_enabled is None or distributed_enabled())
         and torch.distributed.is_initialized()
@@ -258,6 +300,16 @@ def _install_bindings(
     undo_attr = _ENCODER_UNDO_ATTR if encoder else _UNDO_ATTR
     component_name = "encoder" if encoder else "decoder"
     device = next((p.device for p in component.parameters()), torch.device("cpu"))
+    enabled = getattr(vae, "is_distributed_enabled", None)
+    musa_reason = _musa_unsupported_reason(
+        device,
+        family,
+        encoder=encoder,
+        spatial_shard=spatial_shard,
+        distributed=bool(callable(enabled) and enabled()),
+    )
+    if musa_reason is not None:
+        return _skip(level, musa_reason)
     fused_silu_dtypes: frozenset[torch.dtype] = frozenset()
     if device.type in KERNEL_DEVICE_TYPES:
         fused_silu_dtypes = frozenset(
@@ -273,7 +325,8 @@ def _install_bindings(
         exact_bf16_norm=encoder,
         verify_spatial_padding=encoder or level != "channels_last",
         up_blocks_take_first_chunk=family.up_blocks_take_first_chunk,
-        probe_norm_reduction=family.rms_norm_upcasts,
+        probe_norm_reduction=family.rms_norm_upcasts or device.type == "musa",
+        declined_norm_dtypes=MUSA_DECLINED_NORM_DTYPES if device.type == "musa" else frozenset(),
         keep_channels_last=not encoder,
     )
     # Preserve the output projection's validated formulation. Internal decoder

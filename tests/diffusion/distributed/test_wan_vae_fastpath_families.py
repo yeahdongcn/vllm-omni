@@ -289,6 +289,7 @@ def test_registering_a_family_is_all_a_new_implementation_needs(monkeypatch) -> 
 
 def test_registry_installs_on_qwen_vaes(monkeypatch) -> None:
     monkeypatch.setattr(registry_module.current_omni_platform, "is_xpu", lambda: True)
+    monkeypatch.setattr(registry_module.current_omni_platform, "is_musa", lambda: False)
     for name in sorted(BUILDERS):
         model = nn.Module()
         model.vae = _build_pair(name, torch.float32)[1]

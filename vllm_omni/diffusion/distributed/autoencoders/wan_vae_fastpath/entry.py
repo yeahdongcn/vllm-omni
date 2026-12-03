@@ -7,15 +7,41 @@ from __future__ import annotations
 import importlib
 
 import torch.nn as nn
+from vllm.logger import init_logger
 
 from vllm_omni.diffusion.vae_fast_path import VaeFastPathContext
 
 from .families import find_family
 from .install import SPATIAL_LEVEL_ATTR
 
+logger = init_logger(__name__)
+
+
+def _musa_host_resident_reason(vae: nn.Module, ctx: VaeFastPathContext) -> str | None:
+    """Decline a VAE whose parameters are still on the host while the platform is MUSA.
+
+    The installers key their MUSA scope on the parameter device, which is what decides the
+    arithmetic, so they behave identically on every platform when called directly. Only the
+    engine can see a VAE that is about to run on MUSA with its parameters elsewhere, which is
+    the shape a deferred HSDP load leaves them in, and only that configuration is declined here.
+    Spatial-shard decode re-enters the installer later, through
+    :func:`wan_spatial_shard._bind_pending_spatial_fast_path`, where MUSA declines it anyway.
+    """
+    platform = ctx.platform
+    if platform is None or not platform.is_musa():
+        return None
+    device = next((p.device for p in vae.parameters()), None)
+    if device is None or device.type == "musa":
+        return None
+    return f"MUSA is validated for device-resident parameters only, not {device.type}"
+
 
 class WanFamilyVaeFastPath:
-    """Every VAE with a registered :class:`~.families.WanVaeFamily`, on CUDA and XPU."""
+    """Every VAE with a registered :class:`~.families.WanVaeFamily`, on CUDA and XPU.
+
+    MUSA installs the single-GPU decoder of a single-frame Conv2d VAE; its other components
+    and families decline at install time.
+    """
 
     name = "wan_family"
 
@@ -24,11 +50,15 @@ class WanFamilyVaeFastPath:
 
     def supported(self, ctx: VaeFastPathContext) -> bool:
         platform = ctx.platform
-        return platform is not None and bool(platform.is_cuda() or platform.is_xpu())
+        return platform is not None and bool(platform.is_cuda() or platform.is_xpu() or platform.is_musa())
 
     def install(self, vae: nn.Module, component: str, level: str, ctx: VaeFastPathContext):
         # Resolved through the package at call time, so the installers stay patchable there.
         package = importlib.import_module(__package__)
+        musa_reason = _musa_host_resident_reason(vae, ctx)
+        if musa_reason is not None:
+            logger.info("Wan VAE %s fast path (%s) not installed: %s", component, level, musa_reason)
+            return package.WanVaeFastPathReport(level=level, installed=False, reason=musa_reason)
         if component == "decoder":
             # LingBot-World installs its own spatial decoder before registry discovery.
             if (

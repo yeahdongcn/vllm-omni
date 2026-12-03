@@ -73,6 +73,7 @@ class FastPathConfig:
     """Per-installation switches read by the bound forwards."""
 
     fused_silu_dtypes: frozenset[torch.dtype] = frozenset()
+    declined_norm_dtypes: frozenset[torch.dtype] = frozenset()
     channels_last: bool = False
     clone_encoder_shortcuts: bool = False
     fuse_norm_cache: bool = False
@@ -164,6 +165,8 @@ def rms_norm_fastpath(
         return None
 
     cfg = getattr(norm, CFG_ATTR, None)
+    if cfg is not None and x.dtype in cfg.declined_norm_dtypes:
+        return None
     if cfg is not None and cfg.channels_last and _kernels_allowed(x):
         # Tier 2: one read, one write; not bit-exact (different reduction order).
         out = cl.rms_norm_channels_last(x, gamma, norm.scale, silu=silu, bias=bias, exact_bf16=cfg.exact_bf16_norm)
