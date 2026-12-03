@@ -441,6 +441,31 @@ def test_accelerator_fp8_grouped_linear_and_moe_kernels():
     assert _rel_l1(out_triton_128, ref_moe) < 0.015
 
     if device.type == "musa":
+        from vllm_omni.diffusion.models.magi2.fp8_block128 import fp8_mubin_moe_forward
+
+        rw, rids = moe._route_token_major_fp8(x_heads)
+        out_mubin = fp8_mubin_moe_forward(
+            x_heads,
+            rw,
+            rids,
+            packed_w13,
+            packed_w13_s,
+            w2_nt,
+            w2_nt_s,
+            moe._get_fp8_mubin_buffers(device),
+        )
+        assert _rel_l1(out_mubin, ref_moe) < 0.015
+
+        # Also test non-power-of-2 d_head=384 (128-tile path) and biased GroupedLinear.
+        biased_cpu = Magi2GroupedLinear(256, 256, num_experts=3, bias=True, dtype=torch.bfloat16, fp8_block128=True)
+        with torch.no_grad():
+            biased_cpu.weight.view(torch.uint8).copy_(wq.view(torch.uint8))
+            biased_cpu.weight_scale_inv.copy_(ws)
+            biased_cpu.bias.uniform_(-0.1, 0.1)
+        ref_biased = biased_cpu(x_cpu, ModalityDispatcher(modalities_cpu, 3))
+        out_biased_gpu = biased_cpu.to(device)(x_gpu, disp_gpu)
+        assert _rel_l1(out_biased_gpu.cpu(), ref_biased) < 0.01
+
         out_deepgemm = fp8_deepgemm_moe_forward(
             x_heads,
             probs,
