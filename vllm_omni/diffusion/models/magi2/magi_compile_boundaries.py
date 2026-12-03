@@ -22,7 +22,8 @@ if TYPE_CHECKING:
 
 ATTEND_BOUNDARY_OP = "magi2_compile::attend_boundary"
 MOE_BOUNDARY_OP = "magi2_compile::moe_boundary"
-MAGI2_SPLITTING_OPS: tuple[str, str] = (ATTEND_BOUNDARY_OP, MOE_BOUNDARY_OP)
+MOE_RESIDENT_BOUNDARY_OP = "magi2_compile::moe_resident_boundary"
+MAGI2_SPLITTING_OPS: tuple[str, ...] = (ATTEND_BOUNDARY_OP, MOE_BOUNDARY_OP, MOE_RESIDENT_BOUNDARY_OP)
 
 
 class _BlockExecutionContext(threading.local):
@@ -127,9 +128,26 @@ def _run_moe_boundary_impl(routed: torch.Tensor, tensors: list[torch.Tensor], mo
     finally:
         for owner, attr_name, is_param, orig_val in reversed(saved):
             (owner._parameters if is_param else owner._buffers)[attr_name] = orig_val
-        if swapped_from_cpu and hasattr(moe_mod, "_bf16_packed_w13"):
-            moe_mod._bf16_packed_w13 = None  # type: ignore[attr-defined]
-            moe_mod._bf16_packed_w13_key = None  # type: ignore[attr-defined]
+        if swapped_from_cpu:
+            if hasattr(moe_mod, "_bf16_packed_w13"):
+                moe_mod._bf16_packed_w13 = None  # type: ignore[attr-defined]
+                moe_mod._bf16_packed_w13_key = None  # type: ignore[attr-defined]
+            if hasattr(moe_mod, "_owned_fp8_w13"):
+                moe_mod._owned_fp8_w13 = None  # type: ignore[attr-defined]
+                moe_mod._packed_fp8_w13_scale = None  # type: ignore[attr-defined]
+                moe_mod._owned_fp8_w2_nt = None  # type: ignore[attr-defined]
+                moe_mod._fp8_w2_nt_scale = None  # type: ignore[attr-defined]
+                moe_mod._owns_fp8_layout = False  # type: ignore[attr-defined]
+
+
+def _run_moe_resident_boundary_impl(routed: torch.Tensor, moe_id: int) -> torch.Tensor:
+    entry = _MOE_BOUNDARY_REGISTRY.get(moe_id)
+    if entry is None or entry.moe_ref() is None:
+        raise RuntimeError(f"Invalid or expired MAGI-2 MoE boundary id={moe_id}")
+    cp_splits = _BLOCK_EXEC_CTX.cp_split_sizes
+    if cp_splits is None:
+        raise RuntimeError("MAGI-2 block execution context is not bound for moe_resident_boundary")
+    return entry.orig_forward(routed, entry.ep_split_fn(cp_splits)).contiguous()
 
 
 def ensure_boundary_custom_ops_registered() -> None:
@@ -165,6 +183,15 @@ def ensure_boundary_custom_ops_registered() -> None:
                 del tensors, moe_id
                 return torch.empty_like(routed, memory_format=torch.contiguous_format)
 
+            @torch.library.custom_op(MOE_RESIDENT_BOUNDARY_OP, mutates_args=())
+            def moe_resident_boundary(routed: torch.Tensor, moe_id: int) -> torch.Tensor:
+                return _run_moe_resident_boundary_impl(routed, moe_id)
+
+            @moe_resident_boundary.register_fake
+            def _moe_resident_fake(routed: torch.Tensor, moe_id: int) -> torch.Tensor:
+                del moe_id
+                return torch.empty_like(routed, memory_format=torch.contiguous_format)
+
             _CUSTOM_OPS_REGISTERED = True
 
     try:
@@ -187,11 +214,15 @@ class LightweightModalityDispatcher:
         inv_permute_mapping: torch.Tensor,
         group_size_cpu: list[int],
         num_modalities: int,
+        group_size: torch.Tensor | None = None,
+        permuted_modality_mapping: torch.Tensor | None = None,
     ) -> None:
         self.permute_mapping = permute_mapping
         self.inv_permute_mapping = inv_permute_mapping
         self.group_size_cpu = group_size_cpu
         self.num_modalities = num_modalities
+        self.group_size = group_size
+        self.permuted_modality_mapping = permuted_modality_mapping
 
     def dispatch(self, tensor: torch.Tensor) -> list[torch.Tensor]:
         return list(torch.split(tensor, self.group_size_cpu, dim=0))
@@ -207,7 +238,7 @@ class LightweightModalityDispatcher:
         return tensor.index_select(0, self.inv_permute_mapping)
 
 
-def install_layer_boundary_ops(layer: Magi2TransformerLayer) -> None:
+def install_layer_boundary_ops(layer: Magi2TransformerLayer, *, pass_moe_weights: bool = True) -> None:
     """Replace ``attend`` and ``moe_mlp.forward`` on *layer* with splitting custom-op boundaries."""
 
     ensure_boundary_custom_ops_registered()
@@ -261,9 +292,12 @@ def install_layer_boundary_ops(layer: Magi2TransformerLayer) -> None:
             _slots: tuple[tuple[weakref.ReferenceType[nn.Module], str, bool], ...] = slot_tuple,
             _moe_id: int = moe_id,
             _orig: Callable[..., torch.Tensor] = orig_moe_forward,
+            _pass_weights: bool = pass_moe_weights,
         ) -> torch.Tensor:
             if _BLOCK_EXEC_CTX.cp_split_sizes is None:
                 return _orig(routed, sequence_split_sizes)
+            if not _pass_weights:
+                return torch.ops.magi2_compile.moe_resident_boundary(routed, _moe_id)
             current_tensors: list[torch.Tensor] = []
             for owner_ref, attr_name, is_param in _slots:
                 owner = owner_ref()

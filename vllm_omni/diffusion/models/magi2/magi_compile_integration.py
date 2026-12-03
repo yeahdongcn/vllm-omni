@@ -13,6 +13,7 @@ import os
 import sys
 import types
 from collections.abc import Callable, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -102,6 +103,8 @@ def resolve_magi2_compiler_settings(od_config: Any | None = None) -> Magi2Compil
         raw_backend, default="torch", valid=_VALID_BACKENDS, upper=False, name="MAGI2_COMPILER_BACKEND"
     )
     raw_cg, _ = _lookup_config_value(od_config, "magi2_magi_cudagraph", "MAGI2_MAGI_CUDAGRAPH")
+    if raw_cg is None:
+        raw_cg = os.environ.get("MAGI2_MAGI_CUDAGRAPH_MODE")
     cudagraph_str = _parse_choice(
         raw_cg, default="NONE", valid=_VALID_CUDAGRAPH_MODES, upper=True, name="MAGI2_MAGI_CUDAGRAPH"
     )
@@ -302,6 +305,30 @@ def _dispatcher_tensor_map(dispatcher: ModalityDispatcher) -> dict[str, torch.Te
     }
 
 
+@contextmanager
+def _scoped_magi_topology_key(suffix: str | None):
+    if not suffix:
+        yield
+        return
+    prev = os.environ.get("MAGI_COMPILE_TOPOLOGY_KEY")
+    combined = f"{prev}__{suffix}" if prev else suffix
+    os.environ["MAGI_COMPILE_TOPOLOGY_KEY"] = combined
+    try:
+        yield
+    finally:
+        if prev is None:
+            os.environ.pop("MAGI_COMPILE_TOPOLOGY_KEY", None)
+        else:
+            os.environ["MAGI_COMPILE_TOPOLOGY_KEY"] = prev
+
+
+def _shape_topology_suffix(tensors: Mapping[str, torch.Tensor]) -> str:
+    import hashlib
+
+    raw = "_".join(f"{k}:{tuple(t.shape)}" for k, t in sorted(tensors.items()))
+    return "st_" + hashlib.sha1(raw.encode("utf-8")).hexdigest()[:12]
+
+
 def _wrap_lazy_region(
     region: nn.Module,
     *,
@@ -311,25 +338,34 @@ def _wrap_lazy_region(
     extract_dyn_tensors: Callable[..., Mapping[str, torch.Tensor]],
     flatten_args: Callable[..., tuple[Any, ...]] | None = None,
     repack_output: Callable[[Any], Any] | None = None,
+    dynamic: bool = True,
 ) -> Callable[..., Any]:
     magi_compile, *_ = _import_magi_compiler()
     tag_fn = _make_model_tag(tag_name)
     holder: list[Any] = []
 
     def _invoker(*args: Any) -> Any:
+        dyn_tensors = extract_dyn_tensors(*args)
+        if any(t.ndim >= 1 and t.shape[0] == 0 for t in dyn_tensors.values()):
+            return fallback_fn(*args)
         if not holder:
-            dyn_dims = _select_dynamic_dims(extract_dyn_tensors(*args))
-            if dyn_dims is None:
-                return fallback_fn(*args)
+            if dynamic:
+                dyn_dims = _select_dynamic_dims(dyn_tensors)
+                if dyn_dims is None:
+                    return fallback_fn(*args)
+            else:
+                dyn_dims = {}
             holder.append(magi_compile(region, model_tag=tag_fn, dynamic_arg_dims=dyn_dims, config_patch=config_patch))
         call_args = flatten_args(*args) if flatten_args is not None else args
-        result = holder[0](*call_args)
+        topo_suffix = None if dynamic else _shape_topology_suffix(dyn_tensors)
+        with _scoped_magi_topology_key(topo_suffix):
+            result = holder[0](*call_args)
         return repack_output(result) if repack_output is not None else result
 
     return _invoker
 
 
-def _wrap_pre_adapter_region(pre_adapter: nn.Module, settings: Magi2CompilerSettings) -> None:
+def _wrap_pre_adapter_region(pre_adapter: nn.Module, settings: Magi2CompilerSettings, *, dynamic: bool = True) -> None:
     orig = pre_adapter.forward
     patch = _make_config_patch(settings, enable_cpu_offload=False, with_splitting_ops=False)
 
@@ -342,10 +378,11 @@ def _wrap_pre_adapter_region(pre_adapter: nn.Module, settings: Magi2CompilerSett
         config_patch=patch,
         fallback_fn=orig,
         extract_dyn_tensors=lambda p, v, a, t: {"packed": p, "v_idx": v, "a_idx": a, "t_idx": t},
+        dynamic=dynamic,
     )
 
 
-def _wrap_post_adapter_region(post_adapter: nn.Module, settings: Magi2CompilerSettings) -> None:
+def _wrap_post_adapter_region(post_adapter: nn.Module, settings: Magi2CompilerSettings, *, dynamic: bool = True) -> None:
     orig = post_adapter.forward
     patch = _make_config_patch(settings, enable_cpu_offload=False, with_splitting_ops=False)
 
@@ -358,6 +395,7 @@ def _wrap_post_adapter_region(post_adapter: nn.Module, settings: Magi2CompilerSe
         config_patch=patch,
         fallback_fn=orig,
         extract_dyn_tensors=lambda h, v, a: {"hidden_states": h, "v_idx": v, "a_idx": a},
+        dynamic=dynamic,
     )
 
 
@@ -467,7 +505,9 @@ _LAYER_REGION_SPECS: dict[str, RegionSpec] = {
 }
 
 
-def _compile_layer_regions(layer: Magi2TransformerLayer, layer_index: int, settings: Magi2CompilerSettings) -> None:
+def _compile_layer_regions(
+    layer: Magi2TransformerLayer, layer_index: int, settings: Magi2CompilerSettings, *, dynamic: bool = True
+) -> None:
     patch = _make_config_patch(settings, enable_cpu_offload=False, with_splitting_ops=False)
     for method_name in layer.region_methods:
         orig = getattr(layer, method_name)
@@ -480,6 +520,7 @@ def _compile_layer_regions(layer: Magi2TransformerLayer, layer_index: int, setti
             extract_dyn_tensors=extract_fn,
             flatten_args=flatten_fn,
             repack_output=repack_fn,
+            dynamic=dynamic,
         )
         setattr(layer, method_name, wrapped)
 
@@ -556,12 +597,28 @@ def _disable_triton_sinkhorn_if_cpu_only(layers: list[nn.Module] | nn.ModuleList
 
 
 def _build_offloaded_layer_slice(
-    layers: list[nn.Module], settings: Magi2CompilerSettings, *, permute_io: bool, enable_cpu_offload: bool = True
+    layers: list[nn.Module],
+    settings: Magi2CompilerSettings,
+    *,
+    permute_io: bool,
+    enable_cpu_offload: bool = True,
+    dynamic: bool = True,
 ) -> nn.Module:
     if not enable_cpu_offload:
         _disable_triton_sinkhorn_if_cpu_only(layers)
     magi_compile, *_ = _import_magi_compiler()
-    dyn_dims = {"hidden_states": 0, "rope": 0, "permute_mapping": 0, "inv_permute_mapping": 0}
+    use_static_topology = not dynamic and not enable_cpu_offload
+    dyn_dims = (
+        {}
+        if use_static_topology
+        else {
+            "hidden_states": 0,
+            "rope": 0,
+            "permute_mapping": 0,
+            "inv_permute_mapping": 0,
+            "permuted_modality_mapping": 0,
+        }
+    )
     config_patch = _make_config_patch(settings, enable_cpu_offload=enable_cpu_offload, with_splitting_ops=True)
     tag_fn = _make_model_tag("magi2_offload_block" if permute_io else "magi2_offload_layer_slice")
 
@@ -579,10 +636,19 @@ def _build_offloaded_layer_slice(
             rope: torch.Tensor,
             permute_mapping: torch.Tensor,
             inv_permute_mapping: torch.Tensor,
+            permuted_modality_mapping: torch.Tensor,
+            group_size: torch.Tensor,
             group_size_cpu: list[int],
             num_modalities: int,
         ) -> torch.Tensor:
-            light = LightweightModalityDispatcher(permute_mapping, inv_permute_mapping, group_size_cpu, num_modalities)
+            light = LightweightModalityDispatcher(
+                permute_mapping,
+                inv_permute_mapping,
+                group_size_cpu,
+                num_modalities,
+                group_size=group_size,
+                permuted_modality_mapping=permuted_modality_mapping,
+            )
             if permute_io:
                 hidden_states = light.permute(hidden_states)
             for layer in self.layers:
@@ -597,13 +663,19 @@ def _build_offloaded_layer_slice(
             modality_dispatcher: ModalityDispatcher,
             cp_split_sizes: list[int] | torch.Tensor,
         ) -> torch.Tensor:
-            with bind_block_exec_context(varlen_handler, cp_split_sizes):
+            groups = list(modality_dispatcher.group_size_cpu)
+            topo_suffix = (
+                f"s{hidden_states.shape[0]}_g{'_'.join(map(str, groups))}" if use_static_topology else None
+            )
+            with bind_block_exec_context(varlen_handler, cp_split_sizes), _scoped_magi_topology_key(topo_suffix):
                 return self._compiled_forward(
                     hidden_states,
                     rope,
                     modality_dispatcher.permute_mapping,
                     modality_dispatcher.inv_permute_mapping,
-                    list(modality_dispatcher.group_size_cpu),
+                    modality_dispatcher.permuted_modality_mapping,
+                    modality_dispatcher.group_size,
+                    groups,
                     int(modality_dispatcher.num_modalities),
                 )
 
@@ -721,39 +793,43 @@ def maybe_compile_magi2_transformer(
         _compile_magi2_cpu_offload(transformer, resolved, target_device=target_device)
         return True
 
+    dynamic = bool(compile_kwargs.get("dynamic", True))
     whole_block_mode = _parse_bool(
         os.environ.get("MAGI2_MAGI_WHOLE_BLOCK"),
-        default=(resolved.cudagraph_mode == "PIECEWISE"),
+        default=(resolved.cudagraph_mode != "NONE"),
         name="MAGI2_MAGI_WHOLE_BLOCK",
     )
     if whole_block_mode:
         logger.info(
-            "Compiling MAGI-2 Preview whole-block piecewise graph with MagiCompiler (cudagraph_mode=%s, aot=%s).",
+            "Compiling MAGI-2 Preview whole-block piecewise graph with MagiCompiler "
+            "(cudagraph_mode=%s, aot=%s, dynamic=%s).",
             resolved.cudagraph_mode,
             resolved.aot,
+            dynamic,
         )
         _disable_triton_sinkhorn_if_cpu_only(transformer.block.layers)
-        _wrap_pre_adapter_region(transformer.pre_adapter, resolved)
-        _wrap_post_adapter_region(transformer.post_adapter, resolved)
+        _wrap_pre_adapter_region(transformer.pre_adapter, resolved, dynamic=dynamic)
+        _wrap_post_adapter_region(transformer.post_adapter, resolved, dynamic=dynamic)
         for layer in transformer.block.layers:
-            install_layer_boundary_ops(layer)
+            install_layer_boundary_ops(layer, pass_moe_weights=False)
         whole_block = _build_offloaded_layer_slice(
-            list(transformer.block.layers), resolved, permute_io=True, enable_cpu_offload=False
+            list(transformer.block.layers), resolved, permute_io=True, enable_cpu_offload=False, dynamic=dynamic
         )
         object.__setattr__(transformer.block, "_magi2_whole_block", whole_block)
         transformer.block.forward = whole_block.forward  # type: ignore[method-assign]
         return True
 
     logger.info(
-        "Compiling MAGI-2 Preview regions with MagiCompiler (cudagraph_mode=%s, aot=%s).",
+        "Compiling MAGI-2 Preview regions with MagiCompiler (cudagraph_mode=%s, aot=%s, dynamic=%s).",
         resolved.cudagraph_mode,
         resolved.aot,
+        dynamic,
     )
     _disable_triton_sinkhorn_if_cpu_only(transformer.block.layers)
-    _wrap_pre_adapter_region(transformer.pre_adapter, resolved)
-    _wrap_post_adapter_region(transformer.post_adapter, resolved)
+    _wrap_pre_adapter_region(transformer.pre_adapter, resolved, dynamic=dynamic)
+    _wrap_post_adapter_region(transformer.post_adapter, resolved, dynamic=dynamic)
     for layer_index, layer in enumerate(transformer.block.layers):
-        _compile_layer_regions(layer, layer_index, resolved)
+        _compile_layer_regions(layer, layer_index, resolved, dynamic=dynamic)
     return True
 
 
