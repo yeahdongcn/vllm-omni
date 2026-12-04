@@ -259,6 +259,8 @@ def _install_bindings(
     undo_attr = _ENCODER_UNDO_ATTR if encoder else _UNDO_ATTR
     component_name = "encoder" if encoder else "decoder"
     device = next((p.device for p in component.parameters()), torch.device("cpu"))
+    if encoder and device.type == "musa":
+        return _skip(level, "the fused norm+cache encoder path is not bitwise exact on MUSA")
     fused_silu_dtypes: frozenset[torch.dtype] = frozenset()
     if device.type in KERNEL_DEVICE_TYPES:
         fused_silu_dtypes = frozenset(
@@ -274,10 +276,7 @@ def _install_bindings(
         exact_bf16_norm=encoder,
         verify_spatial_padding=encoder or level != "channels_last",
         up_blocks_take_first_chunk=family.up_blocks_take_first_chunk,
-        # ``rms_norm_upcasts`` describes the reference this family's norm forward runs. On
-        # MUSA that forward is ``rms_norm_fastpath_musa``, which normalizes an fp32 copy, so
-        # the bound forward upcasts there whatever the family says for other devices.
-        probe_norm_reduction=family.rms_norm_upcasts or device.type == "musa",
+        probe_norm_reduction=family.rms_norm_upcasts,
         keep_channels_last=not encoder,
     )
     # Preserve the output projection's validated formulation. Internal decoder

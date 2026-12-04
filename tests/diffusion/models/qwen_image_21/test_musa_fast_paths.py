@@ -12,7 +12,7 @@ from torch.nn import functional as F
 
 from tests.helpers.mark import hardware_test
 from vllm_omni.diffusion.layers import exact_bf16_rope_musa as musa_rope
-from vllm_omni.diffusion.layers import vae_norm_epilogue, vae_rms_norm, vae_rms_norm_musa
+from vllm_omni.diffusion.layers import vae_norm_epilogue, vae_rms_norm
 from vllm_omni.diffusion.models.qwen_image_21 import autoencoder_kl_qwenimage21 as vae
 from vllm_omni.diffusion.models.qwen_image_21 import qwen_image_21_transformer as transformer
 
@@ -286,26 +286,9 @@ def _vae_norm_reference(norm: vae.QwenImage21RMS_norm, x: torch.Tensor) -> torch
 @torch.no_grad()
 def test_cpu_vae_norm_keeps_the_reference_path(monkeypatch):
     monkeypatch.setattr(vae, "rms_norm_fastpath", _forbidden("the Wan VAE norm fast path"))
-    monkeypatch.setattr(vae, "rms_norm_fastpath_musa", _forbidden("the MUSA VAE norm fast path"))
     norm = vae.QwenImage21RMS_norm(16, images=False).to(torch.bfloat16)
     x = torch.randn(1, 16, 1, 8, 8, generator=torch.Generator().manual_seed(6)).to(torch.bfloat16)
     torch.testing.assert_close(norm(x), _vae_norm_reference(norm, x), rtol=0, atol=0)
-
-
-@pytest.mark.cpu
-@torch.no_grad()
-def test_musa_vae_norm_declines_off_the_musa_platform(monkeypatch):
-    device = Mock(spec=torch.device, type="musa")
-    norm = vae.QwenImage21RMS_norm(8, images=False).to(torch.bfloat16)
-    x = _on_musa(torch.empty(1, 8, 1, 4, 4, dtype=torch.bfloat16), device)
-    launch = Mock()
-    monkeypatch.setattr(vae_norm_epilogue, "rms_norm_scale", launch)
-    # On MUSA, the dense input takes the epilogue.
-    monkeypatch.setattr(vae_rms_norm_musa, "_HAS_MUSA_KERNEL", True)
-    assert vae_rms_norm_musa.rms_norm_fastpath_musa(norm, x) is launch.return_value.view.return_value
-    # Elsewhere the helper returns None so the caller takes the reference forward.
-    monkeypatch.setattr(vae_rms_norm_musa, "_HAS_MUSA_KERNEL", False)
-    assert vae_rms_norm_musa.rms_norm_fastpath_musa(norm, x) is None
 
 
 @hardware_test(res={"musa": "S5000"}, num_cards=1)
@@ -313,6 +296,12 @@ def test_musa_vae_norm_declines_off_the_musa_platform(monkeypatch):
 @pytest.mark.parametrize("channels_last", [False, True])
 @torch.no_grad()
 def test_musa_vae_norm_matches_the_native_norm(monkeypatch, channels_last, dtype):
+    """The norm stays bitwise its reference on MUSA, now computed by the shared Wan fast path.
+
+    MUSA reaches that path once it is in ``KERNEL_DEVICE_TYPES``, and it must not probe the
+    reduction there: ``UPCAST_NORM_DEVICES`` makes the fast path take ``F.normalize``'s own
+    reduction unconditionally on MUSA.
+    """
     _require_musa()
     generator = torch.Generator().manual_seed(7)
     norm = vae.QwenImage21RMS_norm(96, images=False).to("musa", dtype)
@@ -328,10 +317,19 @@ def test_musa_vae_norm_matches_the_native_norm(monkeypatch, channels_last, dtype
         return launch(*args, **kwargs)
 
     monkeypatch.setattr(vae_norm_epilogue, "rms_norm_scale", counted_launch)
-    # The MUSA path neither goes through the Wan fast path nor probes the reduction.
-    monkeypatch.setattr(vae, "rms_norm_fastpath", _forbidden("the Wan VAE norm fast path"))
+
+    shared = vae.rms_norm_fastpath
+    taken = []
+
+    def counted_shared(*args, **kwargs):
+        out = shared(*args, **kwargs)
+        taken.append(out is not None)
+        return out
+
+    monkeypatch.setattr(vae, "rms_norm_fastpath", counted_shared)
     monkeypatch.setattr(vae_rms_norm, "_fp32_norm_probe", _forbidden("the reduction probe"))
     torch.testing.assert_close(norm(x), _vae_norm_reference(norm, x), rtol=0, atol=0)
+    assert taken == [True]
     # The epilogue kernel takes the dense layout; channels-last inputs take the reference forward.
     assert len(calls) == (0 if channels_last else 1)
     rows = x.contiguous().view(1, 96, -1)

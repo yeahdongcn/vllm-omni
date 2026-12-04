@@ -27,6 +27,9 @@ _MAX_FP32_NORM_VERDICTS = 256
 _FP32_NORM_PROBE_SEED = 0
 
 
+UPCAST_NORM_DEVICES: tuple[str, ...] = ("musa",)
+
+
 def _fp32_norm_probe(x: torch.Tensor) -> bool | None:
     """Compare both reductions on seeded random data shaped like ``x``; ``None`` if that does not fit in memory."""
     need = 2 * (x.nbytes + 2 * x.numel() * 4)  # random input and its fp32 copy, twice over
@@ -61,8 +64,11 @@ def fp32_channel_norm(x: torch.Tensor, *, probe: bool = False) -> torch.Tensor:
     ``probe`` is for the fast-path bindings, whose contract is to be bitwise ``off``: reading the low-precision
     tensor directly is only exact if the backend runs the same reduction as ``F.normalize(x.float(), dim=1)``,
     so the first call per (device, dtype, shape, layout) checks that on random data and otherwise keeps the
-    upcast. Under ``torch.compile`` it is always the upcast (the probe cannot be traced).
+    upcast. Under ``torch.compile`` it is always the upcast (the probe cannot be traced), and on the devices
+    in :data:`UPCAST_NORM_DEVICES` it is the upcast without probing, for every dtype.
     """
+    if probe and x.device.type in UPCAST_NORM_DEVICES:
+        return x.float().norm(2, 1, keepdim=True)
     if not probe or x.dtype is torch.float32:
         return torch.linalg.vector_norm(x, dim=1, keepdim=True, dtype=torch.float32)
     if torch.compiler.is_compiling():
@@ -141,9 +147,14 @@ def rms_norm_fastpath(
 
     ``probe_reduction`` is set by the Wan fast-path bindings, whose output must be bitwise ``off``; see
     :func:`fp32_channel_norm`. A model's own forward leaves it off and keeps the reduction it always used.
+
+    On the devices in :data:`UPCAST_NORM_DEVICES` it is set whatever the caller passed. MUSA's
+    ``linalg.vector_norm`` is not the reduction ``F.normalize`` runs, so reading the tensor directly
+    is never the bitwise-``off`` answer there, at any dtype.
     """
     if torch.is_grad_enabled():
         return None
+    probe_reduction = probe_reduction or x.device.type in UPCAST_NORM_DEVICES
     if not getattr(norm, "channel_first", False):
         return None
     norm_bias = norm.bias
