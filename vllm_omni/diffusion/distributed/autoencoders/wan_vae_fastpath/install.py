@@ -188,6 +188,7 @@ def install_wan_vae_fastpath(vae: nn.Module, *, level: str = "lossless") -> WanV
         not spatial
         and isinstance(parallel_mode, str)
         and parallel_mode.startswith("spatial_shard")
+        and executor is not None
         and getattr(executor, "parallel_size", 1) > 1
         and (distributed_enabled is None or distributed_enabled())
         and torch.distributed.is_initialized()
@@ -258,6 +259,8 @@ def _install_bindings(
     undo_attr = _ENCODER_UNDO_ATTR if encoder else _UNDO_ATTR
     component_name = "encoder" if encoder else "decoder"
     device = next((p.device for p in component.parameters()), torch.device("cpu"))
+    if encoder and device.type == "musa":
+        return _skip(level, "the fused norm+cache encoder path is not bitwise exact on MUSA")
     fused_silu_dtypes: frozenset[torch.dtype] = frozenset()
     if device.type in KERNEL_DEVICE_TYPES:
         fused_silu_dtypes = frozenset(

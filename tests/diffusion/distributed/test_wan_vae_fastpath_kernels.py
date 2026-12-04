@@ -50,7 +50,7 @@ LOW_PRECISION = [torch.bfloat16, torch.float16]
 # defers it on XPU (forwards._may_defer_conv_bias); test_xpu_lossless_keeps_conv_bias_in_the_conv
 # covers that side.
 _LOSSLESS_DEFERS_CONV_BIAS = pytest.mark.skipif(
-    DEVICE == "xpu", reason="lossless keeps the conv bias inside the convolution on XPU"
+    DEVICE in ("xpu", "musa"), reason="lossless keeps the conv bias inside the convolution on XPU and MUSA"
 )
 ALL_DTYPES = [torch.bfloat16, torch.float16, torch.float32]
 # Intel CI runs only the tests marked _XPU_CI (under a minute on one B60): enough to show
