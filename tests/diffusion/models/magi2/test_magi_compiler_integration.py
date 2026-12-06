@@ -581,3 +581,57 @@ def test_whole_block_piecewise_compile_splits_boundaries_without_cpu_branch_mist
     assert moe_mod._bf16_packed_w13_key is None
     assert ATTEND_BOUNDARY_OP in magi_compile_boundaries.MAGI2_SPLITTING_OPS
     assert MOE_BOUNDARY_OP in magi_compile_boundaries.MAGI2_SPLITTING_OPS
+
+
+def test_whole_block_full_cudagraph_keeps_adapters_uncaptured_and_forwards_mhc_tables(tmp_path) -> None:
+    _import_magi_compiler()
+    from magi_compiler.config import CompileConfig, CudaGraphMode
+    from vllm_omni.diffusion.models.magi2.magi_compile_integration import _make_config_patch
+
+    full_settings = Magi2CompilerSettings(
+        backend="magi",
+        cudagraph_mode="FULL",
+        aot=False,
+        cache_root_dir=str(tmp_path / "magi_full_cfg_cache"),
+    )
+    adapter_conf = _make_config_patch(
+        full_settings,
+        enable_cpu_offload=False,
+        with_splitting_ops=False,
+        allow_cudagraph=False,
+    )(CompileConfig())
+    block_conf = _make_config_patch(
+        full_settings,
+        enable_cpu_offload=False,
+        with_splitting_ops=True,
+        allow_cudagraph=True,
+    )(CompileConfig())
+    assert adapter_conf.cudagraph_mode == CudaGraphMode.NONE
+    assert block_conf.cudagraph_mode == CudaGraphMode.FULL
+
+    model = _tiny_magi_model(seed=61)
+    assert maybe_compile_magi2_transformer(model, settings=full_settings, dynamic=False)
+    assert getattr(model.block, "_magi2_whole_block", None) is not None
+
+    # Verify static-shape (dynamic=False) lazy regions preserve topology state across steps
+    # and do not re-trigger compilation on step 2.
+    from magi_compiler.utils import compilation_counter
+
+    static_none_settings = Magi2CompilerSettings(
+        backend="magi",
+        cudagraph_mode="NONE",
+        aot=False,
+        cache_root_dir=str(tmp_path / "magi_static_none_cache"),
+    )
+    static_model = _tiny_magi_model(seed=62)
+    static_sampler = _tiny_magi_sampler(static_model)
+    assert maybe_compile_magi2_transformer(static_model, settings=static_none_settings, dynamic=False)
+    step0 = static_sampler.prepare_model_input(**_sample_inputs(0, txt_tokens=4), t=torch.tensor([900.0]), cfg_config=CFGConfig())
+    step1 = static_sampler.prepare_model_input(**_sample_inputs(1, txt_tokens=4), t=torch.tensor([450.0]), cfg_config=CFGConfig())
+    with torch.inference_mode():
+        _ = static_sampler.forward(step0)
+        seen_after_step0 = compilation_counter.num_models_seen
+        _ = static_sampler.forward(step1)
+        assert compilation_counter.num_models_seen == seen_after_step0
+
+

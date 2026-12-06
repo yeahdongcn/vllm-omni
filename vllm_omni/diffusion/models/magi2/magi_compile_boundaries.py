@@ -138,6 +138,9 @@ def _run_moe_boundary_impl(routed: torch.Tensor, tensors: list[torch.Tensor], mo
                 moe_mod._owned_fp8_w2_nt = None  # type: ignore[attr-defined]
                 moe_mod._fp8_w2_nt_scale = None  # type: ignore[attr-defined]
                 moe_mod._owns_fp8_layout = False  # type: ignore[attr-defined]
+            if hasattr(moe_mod, "_router_gate_planes"):
+                moe_mod._router_gate_planes = None  # type: ignore[attr-defined]
+                moe_mod._router_gate_key = None  # type: ignore[attr-defined]
 
 
 def _run_moe_resident_boundary_impl(routed: torch.Tensor, moe_id: int) -> torch.Tensor:
@@ -216,6 +219,9 @@ class LightweightModalityDispatcher:
         num_modalities: int,
         group_size: torch.Tensor | None = None,
         permuted_modality_mapping: torch.Tensor | None = None,
+        mhc_starts: torch.Tensor | None = None,
+        mhc_ends: torch.Tensor | None = None,
+        mhc_mods: torch.Tensor | None = None,
     ) -> None:
         self.permute_mapping = permute_mapping
         self.inv_permute_mapping = inv_permute_mapping
@@ -223,6 +229,9 @@ class LightweightModalityDispatcher:
         self.num_modalities = num_modalities
         self.group_size = group_size
         self.permuted_modality_mapping = permuted_modality_mapping
+        self.mhc_starts = mhc_starts
+        self.mhc_ends = mhc_ends
+        self.mhc_mods = mhc_mods
 
     def dispatch(self, tensor: torch.Tensor) -> list[torch.Tensor]:
         return list(torch.split(tensor, self.group_size_cpu, dim=0))
