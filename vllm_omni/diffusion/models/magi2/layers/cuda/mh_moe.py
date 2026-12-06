@@ -15,6 +15,7 @@ from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm_omni.platforms import current_omni_platform
 
 from ...fp8_block128 import (
+    ROUTING_PAD,
     can_route_topk_token_major_fused,
     can_use_fp8_mubin_moe,
     copy_fp8_bytes_,
@@ -463,7 +464,7 @@ class BF16Magi2MultiHeadMoE(NativeMagi2MultiHeadMoE):
         self._fp8_w2_nt_scale: torch.Tensor | None = None
         self._owns_fp8_layout = False
         self._fp8_route_buffers: tuple[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] | None = None
-        self._fp8_mubin_buffers: tuple[torch.Tensor, torch.Tensor] | None = None
+        self._fp8_mubin_buffers: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None
 
     def _apply(self, fn, recurse: bool = True):
         # Do not migrate an extra full-size derived weight bank on .to().
@@ -472,6 +473,8 @@ class BF16Magi2MultiHeadMoE(NativeMagi2MultiHeadMoE):
         self._bf16_route_buffers = None
         self._fp8_route_buffers = None
         self._fp8_mubin_buffers = None
+        self._router_gate_planes = None
+        self._router_gate_key = None
         if self.fp8_block128:
             self._owned_fp8_w13 = None
             self._packed_fp8_w13_scale = None
@@ -574,23 +577,28 @@ class BF16Magi2MultiHeadMoE(NativeMagi2MultiHeadMoE):
         self._owned_fp8_w2_nt = w2_nt
         self._fp8_w2_nt_scale = self.W_down_scale_inv.transpose(1, 2).contiguous()
         self._owns_fp8_layout = True
+        if device.type == "musa":
+            self._router_gate()
+            self._get_fp8_mubin_buffers(device)
 
-    def _get_fp8_mubin_buffers(self, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+    def _get_fp8_mubin_buffers(
+        self, device: torch.device
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         bufs = self._fp8_mubin_buffers
         e = self.local_flatten_num_experts
         if bufs is None or bufs[0].numel() != e or bufs[0].device != device:
             bufs = (
                 torch.empty((e,), device=device, dtype=torch.int32),
                 torch.empty((e,), device=device, dtype=torch.int32),
+                torch.zeros((e * ROUTING_PAD,), device=device, dtype=torch.int32),
+                torch.zeros((e * ROUTING_PAD,), device=device, dtype=torch.int32),
             )
             self._fp8_mubin_buffers = bufs
         return bufs
 
     def _route_token_major_fp8(self, x_heads: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         if x_heads.shape[0] > 0:
-            gate = self.gate.view(self.local_num_heads, self.num_experts, self.d_head).float()
-            x_route = x_heads.transpose(0, 1).to(torch.float32, memory_format=torch.contiguous_format)
-            logits = torch.einsum("hsd,hed->hse", x_route, gate)
+            logits = self._compute_router_logits(x_heads)
             if can_route_topk_token_major_fused(logits, self.top_k, self.config.score_func):
                 bias_source = (os.environ.get("MAGI2_ROUTER_BIAS_SOURCE") or "ema").strip().lower()
                 bias_tensor = self.router.expert_bias if bias_source == "main" else self.router.expert_bias_ema
@@ -781,6 +789,7 @@ class BF16Magi2MultiHeadMoE(NativeMagi2MultiHeadMoE):
         """Materialize derived BF16 or FP8 weights outside the inference hot path."""
 
         if self.fp8_block128:
+            self._owns_fp8_layout = True
             self.prepare_fp8_owned_layout()
             return
         # Reload may mutate inference tensors without a version counter.

@@ -22,6 +22,7 @@ from ...fp8_block128 import (
     torch_fp8_mh_moe_forward,
 )
 from ...parallel import Magi2ParallelGroup, ep_dispatch, ep_undispatch, get_magi2_ep_group
+from ...router_fp16x2 import can_use_router_fp16x2, router_logits_fp16x2, split_gate_fp16
 
 RoutingScore = Literal["softmax", "sigmoid"]
 
@@ -168,6 +169,8 @@ class Magi2MultiHeadMoE(nn.Module):
     """Checkpoint-compatible head-routed experts with a pure-Torch fallback."""
 
     _compute_topk_probs_and_indices = staticmethod(compute_topk_probs_and_indices)
+    _router_gate_planes: tuple[torch.Tensor, torch.Tensor] | None = None
+    _router_gate_key: tuple | None = None
 
     _EP_SHARDED_PARAMETER_NAMES = frozenset(
         {
@@ -343,11 +346,32 @@ class Magi2MultiHeadMoE(nn.Module):
         self.dispatch_group = group
         self.dispatch_replicas = group.world_size // size
 
-    def _route(self, x_heads: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def _router_gate(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return cached FP16 ``(hi, lo)`` planes of ``self.gate``, rebuilt only on weight change."""
+
+        gate = self.gate.view(self.local_num_heads, self.num_experts, self.d_head)
+        key = (
+            gate.data_ptr(),
+            None if gate.is_inference() else gate._version,
+            gate.device,
+            tuple(gate.shape),
+        )
+        if self._router_gate_planes is None or self._router_gate_key != key:
+            self._router_gate_planes = split_gate_fp16(gate)
+            self._router_gate_key = key
+        return self._router_gate_planes
+
+    def _compute_router_logits(self, x_heads: torch.Tensor) -> torch.Tensor:
+        if can_use_router_fp16x2(x_heads, self.num_experts):
+            g_hi, g_lo = self._router_gate()
+            return router_logits_fp16x2(x_heads, g_hi, g_lo)
         gate = self.gate.view(self.local_num_heads, self.num_experts, self.d_head).float()
         # The router bmm reads a contiguous head-major operand; cast and permute in one copy.
         x_route = x_heads.transpose(0, 1).to(torch.float32, memory_format=torch.contiguous_format)
-        logits = torch.einsum("hsd,hed->hse", x_route, gate)
+        return torch.einsum("hsd,hed->hse", x_route, gate)
+
+    def _route(self, x_heads: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        logits = self._compute_router_logits(x_heads)
         bias_source = (os.environ.get("MAGI2_ROUTER_BIAS_SOURCE") or "ema").strip().lower()
         bias_tensor = self.router.expert_bias if bias_source == "main" else self.router.expert_bias_ema
         bias = bias_tensor.view(self.local_num_heads, self.num_experts)
