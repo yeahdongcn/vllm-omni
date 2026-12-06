@@ -477,3 +477,46 @@ def test_accelerator_fp8_grouped_linear_and_moe_kernels():
             swiglu7_pair,
         )
         assert _rel_l1(out_deepgemm, ref_moe) < 0.015
+
+        # Verify FP16x2 router parity vs FP32 SGEMM and fused sink-scale epilogue parity.
+        from vllm_omni.diffusion.models.magi2.layers.musa.attention_ops import (
+            _HAS_PRECISE_MATH,
+            _sink_scale_kernel,
+        )
+        from vllm_omni.diffusion.models.magi2.layers.native.attention_ops import (
+            _sink_lse,
+            correct_out_lse_with_sink,
+        )
+        from vllm_omni.diffusion.models.magi2.router_fp16x2 import router_logits_fp16x2, split_gate_fp16
+
+        x_router = torch.randn(257, 3, 256, device=device, dtype=torch.bfloat16)
+        gate_f32 = torch.randn(3, 256, 256, device=device, dtype=torch.float32) * 0.2
+        ref_logits = torch.einsum("hsd,hed->hse", x_router.transpose(0, 1).float(), gate_f32)
+        gh, gl = split_gate_fp16(gate_f32)
+        cand_logits = router_logits_fp16x2(x_router, gh, gl)
+        assert (cand_logits - ref_logits).abs().max().item() < 5e-5
+
+        attn_out = torch.randn(129, 8, 128, device=device, dtype=torch.bfloat16)
+        lse = torch.randn(8, 129, device=device, dtype=torch.float32)
+        lse[0, 0] = float("-inf")
+        lse[1, 1] = float("nan")
+        sink = torch.randn(2, 8, device=device, dtype=torch.float32)
+        ref_sink_out = correct_out_lse_with_sink(attn_out.float(), lse, sink)[0].to(torch.bfloat16)
+        cand_sink_out = torch.empty_like(attn_out)
+        sl = _sink_lse(sink).reshape(-1).contiguous()
+        _sink_scale_kernel[((129 + 7) // 8, 8)](
+            attn_out,
+            cand_sink_out,
+            lse,
+            sl,
+            129,
+            lse.stride(0),
+            lse.stride(1),
+            H=8,
+            D=128,
+            ROWS_PER_CTA=8,
+            PRECISE_MATH=_HAS_PRECISE_MATH,
+            num_warps=4,
+        )
+        torch.testing.assert_close(cand_sink_out, ref_sink_out, rtol=0, atol=0)
+

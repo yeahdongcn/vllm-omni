@@ -46,6 +46,17 @@ _HAS_PRECISE_EXP = _tl_libdevice is not None and hasattr(_tl_libdevice, "exp")
 
 FP8_BLOCK_SIZE = 128
 FP8_E4M3_MAX = 448.0
+# One routing counter per 128 B cache sector so histogram/scatter atomics on hot experts
+# never contend on adjacent 4 B words in the same cache line.
+ROUTING_PAD = 32
+
+_MOE_GEMM_BACKEND = os.environ.get("MAGI2_FP8_MOE_GEMM_BACKEND", "mubin").strip().lower()
+if _MOE_GEMM_BACKEND not in ("mubin", "mutlass", "auto"):
+    raise ValueError(f"unsupported MAGI2_FP8_MOE_GEMM_BACKEND={_MOE_GEMM_BACKEND!r}")
+_ALIGN_ENV = os.environ.get("MAGI2_FP8_MOE_ALIGNMENT_M")
+_NUM_MP_ENV = os.environ.get("MAGI2_FP8_MOE_NUM_MP")
+_MOE_GEMM_ALIGNMENT_M = int(_ALIGN_ENV) if _ALIGN_ENV else None
+_MOE_GEMM_NUM_MP = int(_NUM_MP_ENV) if _NUM_MP_ENV else None
 
 
 @dataclass(frozen=True)
@@ -753,6 +764,12 @@ def select_fp8_moe_block_m(num_routes: int, num_experts: int) -> int:
     """Choose Triton route-alignment block_m to stay within S5000 register budget."""
 
     del num_routes, num_experts
+    forced = os.environ.get("MAGI2_FP8_MOE_BLOCK_M")
+    if forced:
+        value = int(forced)
+        if value <= 0:
+            raise ValueError(f"MAGI2_FP8_MOE_BLOCK_M must be positive, got {forced}")
+        return value
     if current_omni_platform.is_musa():
         return 64
     return 128
@@ -983,58 +1000,60 @@ def _routing_topk_token_major_kernel(
     head = pid // tiles_per_head
     tile = pid - head * tiles_per_head
 
-    token_offsets = tile * block_t + tl.arange(0, block_t)
-    token_mask = token_offsets < num_tokens
-    expert_offsets = tl.arange(0, experts_pad)
-    expert_mask = expert_offsets < num_experts
-    live = token_mask[:, None] & expert_mask[None, :]
+    tok = tile * block_t + tl.arange(0, block_t)
+    tmask = tok < num_tokens
+    eoff = tl.arange(0, experts_pad)
+    eofff = eoff.to(tl.float32)
+    emask = eoff < num_experts
+    live = tmask[:, None] & emask[None, :]
 
-    logits_ptrs = (
-        logits_ptr
-        + head.to(tl.int64) * stride_h
-        + token_offsets[:, None].to(tl.int64) * stride_t
-        + expert_offsets[None, :]
-    )
-    logits = tl.load(logits_ptrs, mask=live, other=0.0)
+    base = logits_ptr + head.to(tl.int64) * stride_h
+    row_base = base + tok.to(tl.int64) * stride_t
+    logits = tl.load(row_base[:, None] + eoff[None, :], mask=live, other=0.0)
     if precise_exp:
         scores = 1.0 / (1.0 + _tl_libdevice.exp(-logits))
     else:
         scores = 1.0 / (1.0 + tl.exp(-logits))
-    selection_scores = scores
+    sel = scores
     if has_bias:
-        bias = tl.load(bias_ptr + head * num_experts + expert_offsets, mask=expert_mask, other=0.0)
-        clamped_bias = tl.minimum(tl.maximum(bias, -3.4028234663852886e38), 3.4028234663852886e38)
-        selection_scores = selection_scores + tl.where(bias == bias, clamped_bias, bias)[None, :]
+        b = tl.load(bias_ptr + head * num_experts + eoff, mask=emask, other=0.0)
+        bcl = tl.minimum(tl.maximum(b, -3.4028234663852886e38), 3.4028234663852886e38)
+        sel = sel + tl.where(b == b, bcl, b)[None, :]
 
-    order_key = tl.where(selection_scores == selection_scores, selection_scores, float("inf"))
-    order_key = tl.where(live, order_key, float("-inf"))
+    sel = tl.where(sel == sel, sel, float("inf"))
+    m = tl.where(live, sel, float("-inf"))
 
     route_offsets = tl.arange(0, top_k_pad)
-    topk_probs = tl.zeros((block_t, top_k_pad), dtype=tl.float32)
-    topk_indices = tl.zeros((block_t, top_k_pad), dtype=tl.int32)
-    l1_norm = tl.zeros((block_t,), dtype=tl.float32)
-    head_expert_base = head.to(tl.int32) * num_experts
+    probs = tl.zeros((block_t, top_k_pad), dtype=tl.float32)
+    inds = tl.zeros((block_t, top_k_pad), dtype=tl.int32)
+    l1 = tl.zeros((block_t,), dtype=tl.float32)
+    hbase = head.to(tl.int32) * num_experts
 
     for k in tl.static_range(0, top_k):
-        best_score = tl.max(order_key, axis=1)
-        best_expert = tl.min(tl.where(order_key == best_score[:, None], expert_offsets, experts_pad), axis=1)
-        selected = expert_offsets[None, :] == best_expert[:, None]
-        probability = tl.sum(tl.where(selected, scores, 0.0), axis=1)
-        is_route = route_offsets == k
-        topk_probs += tl.where(is_route[None, :], probability[:, None], 0.0)
-        topk_indices += tl.where(is_route[None, :], best_expert[:, None].to(tl.int32) + head_expert_base, 0)
-        order_key = tl.where(selected, float("-inf"), order_key)
-        l1_norm += tl.abs(probability)
+        v = tl.max(m, axis=1)
+        hit = m == v[:, None]
+        idxf = tl.min(tl.where(hit, eofff[None, :], 1e30), axis=1)
+        bidx = idxf.to(tl.int32)
+        sel_logit = tl.load(row_base + bidx.to(tl.int64), mask=tmask, other=0.0)
+        if precise_exp:
+            p = 1.0 / (1.0 + _tl_libdevice.exp(-sel_logit))
+        else:
+            p = 1.0 / (1.0 + tl.exp(-sel_logit))
+        is_r = route_offsets == k
+        probs = tl.where(is_r[None, :], p[:, None], probs)
+        inds = tl.where(is_r[None, :], (bidx + hbase)[:, None], inds)
+        l1 += tl.abs(p)
+        m = tl.where(eofff[None, :] == idxf[:, None], float("-inf"), m)
 
     if route_norm:
-        topk_probs = topk_probs / tl.maximum(l1_norm, norm_eps, propagate_nan=tl.PropagateNan.ALL)[:, None]
-    topk_probs = topk_probs * route_scale
+        probs = probs / tl.maximum(l1, norm_eps, propagate_nan=tl.PropagateNan.ALL)[:, None]
+    probs = probs * route_scale
 
-    store_mask = token_mask[:, None] & (route_offsets[None, :] < top_k)
-    tm_row = token_offsets.to(tl.int64) * num_heads + head.to(tl.int64)
+    store_mask = tmask[:, None] & (route_offsets[None, :] < top_k)
+    tm_row = tok.to(tl.int64) * num_heads + head.to(tl.int64)
     store_offsets = tm_row[:, None] * top_k + route_offsets[None, :]
-    tl.store(weights_ptr + store_offsets, topk_probs, mask=store_mask)
-    tl.store(route_ids_ptr + store_offsets, topk_indices, mask=store_mask)
+    tl.store(weights_ptr + store_offsets, probs, mask=store_mask)
+    tl.store(route_ids_ptr + store_offsets, inds, mask=store_mask)
 
 
 def can_route_topk_token_major_fused(
@@ -1068,15 +1087,23 @@ def route_topk_token_major_fused(
     experts_pad = max(16, triton.next_power_of_2(num_experts))
     top_k_pad = max(2, triton.next_power_of_2(top_k))
     if experts_pad <= 256:
-        block_t, num_warps = 8, 4
+        block_t, num_warps = 16, 8
     elif experts_pad == 512:
-        block_t, num_warps = 4, 4
+        block_t, num_warps = 4, 8
     else:
         block_t, num_warps = 2, 8
     tiles_per_head = triton.cdiv(num_tokens, block_t)
     dense_bias = None
     if expert_bias is not None:
-        dense_bias = expert_bias.view(heads, -1).expand(heads, num_experts).to(torch.float32).contiguous()
+        dense_bias = (
+            expert_bias.view(heads, num_experts)
+            if (
+                expert_bias.dtype == torch.float32
+                and expert_bias.is_contiguous()
+                and expert_bias.numel() == heads * num_experts
+            )
+            else expert_bias.view(heads, -1).expand(heads, num_experts).to(torch.float32).contiguous()
+        )
     weights = torch.empty((num_tokens * heads, top_k), device=router_logits.device, dtype=torch.float32)
     route_ids = torch.empty((num_tokens * heads, top_k), device=router_logits.device, dtype=torch.int32)
     _routing_topk_token_major_kernel[(heads * tiles_per_head,)](
@@ -1106,22 +1133,40 @@ def route_topk_token_major_fused(
 
 
 @triton.jit
-def _moe_count_experts_kernel(route_ids_ptr, counts_ptr, num_routes, BLOCK: tl.constexpr):
+def _moe_count_experts_kernel(
+    route_ids_ptr,
+    counts_ptr,
+    num_routes,
+    BLOCK: tl.constexpr,
+    counts_stride: tl.constexpr,
+):
     pid = tl.program_id(0)
     offs = pid * BLOCK + tl.arange(0, BLOCK)
     mask = offs < num_routes
-    e = tl.load(route_ids_ptr + offs, mask=mask, other=-1)
-    valid = mask & (e >= 0)
-    tl.atomic_add(counts_ptr + tl.where(valid, e, 0), tl.where(valid, 1, 0))
+    e = tl.load(route_ids_ptr + offs, mask=mask, other=0)
+    tl.atomic_add(counts_ptr + e.to(tl.int64) * counts_stride, tl.where(mask, 1, 0), mask=mask, sem="relaxed")
 
 
 @triton.jit
-def _moe_excl_cumsum_kernel(counts_ptr, offsets_ptr, num_experts: tl.constexpr, experts_pad: tl.constexpr):
+def _moe_excl_cumsum_kernel(
+    counts_pad_ptr,
+    counts_ptr,
+    offsets_ptr,
+    write_cursor_ptr,
+    num_experts: tl.constexpr,
+    experts_pad: tl.constexpr,
+    counts_stride: tl.constexpr,
+    cursor_stride: tl.constexpr,
+):
     offs = tl.arange(0, experts_pad)
-    mask = offs < num_experts
-    c = tl.load(counts_ptr + offs, mask=mask, other=0)
+    m = offs < num_experts
+    c = tl.load(counts_pad_ptr + offs * counts_stride, mask=m, other=0)
     incl = tl.cumsum(c, axis=0)
-    tl.store(offsets_ptr + offs, incl - c, mask=mask)
+    excl = incl - c
+    tl.store(offsets_ptr + offs, excl, mask=m)
+    tl.store(write_cursor_ptr + offs * cursor_stride, excl, mask=m)
+    tl.store(counts_ptr + offs, c, mask=m)
+    tl.store(counts_pad_ptr + offs * counts_stride, tl.zeros((experts_pad,), dtype=tl.int32), mask=m)
 
 
 @triton.jit
@@ -1133,12 +1178,13 @@ def _moe_assign_ranks_kernel(
     num_routes,
     top_k: tl.constexpr,
     BLOCK: tl.constexpr,
+    wstride: tl.constexpr,
 ):
     pid = tl.program_id(0)
     offs = pid * BLOCK + tl.arange(0, BLOCK)
     mask = offs < num_routes
     e = tl.load(route_ids_ptr + offs, mask=mask, other=0)
-    dst = tl.atomic_add(write_offsets_ptr + e, tl.where(mask, 1, 0))
+    dst = tl.atomic_add(write_offsets_ptr + e.to(tl.int64) * wstride, tl.where(mask, 1, 0), sem="relaxed")
     tl.store(inv_perm_ptr + offs, dst, mask=mask)
     tl.store(sorted_src_row_ptr + dst, offs // top_k, mask=mask)
 
@@ -1183,6 +1229,7 @@ def _swiglu7_and_fp8_group128_quant_kernel(
     SWIGLU_ALPHA: tl.constexpr,
     SWIGLU_LIMIT: tl.constexpr,
     ROWS_PER_CTA: tl.constexpr,
+    USE_I32_INDEX: tl.constexpr,
 ):
     pid_m = tl.program_id(0)
     pid_g = tl.program_id(1)
@@ -1191,10 +1238,11 @@ def _swiglu7_and_fp8_group128_quant_kernel(
     cols = pid_g * GROUP_SIZE + tl.arange(0, GROUP_SIZE)
 
     stride_in = 2 * half_N
-    gate_ptrs = mm1_ptr + rows[:, None].to(tl.int64) * stride_in + cols[None, :]
+    row_idx = rows if USE_I32_INDEX else rows.to(tl.int64)
+    gate_ptrs = mm1_ptr + row_idx[:, None] * stride_in + cols[None, :]
     up_ptrs = gate_ptrs + half_N
-    gate = tl.load(gate_ptrs, mask=row_mask[:, None], other=0.0).to(tl.float32)
-    up = tl.load(up_ptrs, mask=row_mask[:, None], other=0.0).to(tl.float32)
+    gate = tl.load(gate_ptrs, mask=row_mask[:, None], other=0.0, eviction_policy="evict_first").to(tl.float32)
+    up = tl.load(up_ptrs, mask=row_mask[:, None], other=0.0, eviction_policy="evict_first").to(tl.float32)
 
     gate_c = tl.minimum(gate, SWIGLU_LIMIT)
     up_c = tl.minimum(tl.maximum(up, -SWIGLU_LIMIT), SWIGLU_LIMIT)
@@ -1204,9 +1252,9 @@ def _swiglu7_and_fp8_group128_quant_kernel(
     scale = amax / 448.0
     q = tl.minimum(tl.maximum(act / scale[:, None], -448.0), 448.0).to(out_q_ptr.dtype.element_ty)
 
-    tl.store(out_q_ptr + rows[:, None].to(tl.int64) * half_N + cols[None, :], q, mask=row_mask[:, None])
+    tl.store(out_q_ptr + row_idx[:, None] * half_N + cols[None, :], q, mask=row_mask[:, None])
     num_groups = half_N // GROUP_SIZE
-    tl.store(out_s_ptr + rows.to(tl.int64) * num_groups + pid_g, scale, mask=row_mask)
+    tl.store(out_s_ptr + row_idx * num_groups + pid_g, scale, mask=row_mask)
 
 
 @triton.jit
@@ -1272,7 +1320,7 @@ def fp8_mubin_moe_forward(
     packed_w13_scale: torch.Tensor,
     w2_nt: torch.Tensor,
     w2_nt_scale: torch.Tensor,
-    mubin_buffers: tuple[torch.Tensor, torch.Tensor] | None = None,
+    mubin_buffers: tuple[torch.Tensor, ...] | None = None,
 ) -> torch.Tensor:
     """Run MAGI-2 Multi-Head MoE via MUSA MATE ``mubin`` W8A8 block-128 grouped GEMMs."""
 
@@ -1295,29 +1343,56 @@ def fp8_mubin_moe_forward(
         hidden = hidden.contiguous()
     a1_fp8, a1_scale = per_token_group_quant_fp8_128(hidden)
 
-    if mubin_buffers is not None and mubin_buffers[0].numel() == num_experts and mubin_buffers[0].device == device:
-        counts_buf, offsets_buf = mubin_buffers
+    if (
+        mubin_buffers is not None
+        and len(mubin_buffers) == 4
+        and mubin_buffers[0].numel() == num_experts
+        and mubin_buffers[2].numel() == num_experts * ROUTING_PAD
+        and mubin_buffers[0].device == device
+    ):
+        counts_buf, offsets_buf, hist_buf, cursor_buf = mubin_buffers
     else:
         counts_buf = torch.empty((num_experts,), device=device, dtype=torch.int32)
         offsets_buf = torch.empty((num_experts,), device=device, dtype=torch.int32)
+        hist_buf = torch.zeros((num_experts * ROUTING_PAD,), device=device, dtype=torch.int32)
+        cursor_buf = torch.zeros((num_experts * ROUTING_PAD,), device=device, dtype=torch.int32)
 
-    counts_buf.zero_()
     _moe_count_experts_kernel[(triton.cdiv(num_routes, 1024),)](
-        route_ids, counts_buf, num_routes, BLOCK=1024, num_warps=4
+        route_ids, hist_buf, num_routes, BLOCK=1024, counts_stride=ROUTING_PAD, num_warps=4
     )
     experts_pad = max(16, triton.next_power_of_2(num_experts))
     if experts_pad <= 4096:
         _moe_excl_cumsum_kernel[(1,)](
-            counts_buf, offsets_buf, num_experts=num_experts, experts_pad=experts_pad, num_warps=8
+            hist_buf,
+            counts_buf,
+            offsets_buf,
+            cursor_buf,
+            num_experts=num_experts,
+            experts_pad=experts_pad,
+            counts_stride=ROUTING_PAD,
+            cursor_stride=ROUTING_PAD,
+            num_warps=8,
         )
     else:
+        counts_view = hist_buf[::ROUTING_PAD]
+        counts_buf.copy_(counts_view)
         torch.cumsum(counts_buf, dim=0, dtype=torch.int32, out=offsets_buf)
         offsets_buf.sub_(counts_buf)
+        cursor_buf[::ROUTING_PAD].copy_(offsets_buf)
+        counts_view.zero_()
 
     sorted_src_row = torch.empty((num_routes,), device=device, dtype=torch.int32)
     inv_perm = torch.empty((num_routes,), device=device, dtype=torch.int32)
     _moe_assign_ranks_kernel[(triton.cdiv(num_routes, 256),)](
-        route_ids, offsets_buf, sorted_src_row, inv_perm, num_routes, top_k=top_k, BLOCK=256, num_warps=4
+        route_ids,
+        cursor_buf,
+        sorted_src_row,
+        inv_perm,
+        num_routes,
+        top_k=top_k,
+        BLOCK=256,
+        wstride=ROUTING_PAD,
+        num_warps=4,
     )
 
     block_d = 256 if (hidden_size % 256 == 0) else 128
@@ -1349,11 +1424,14 @@ def fp8_mubin_moe_forward(
         major_a_mode="K",
         major_b_mode="K",
         scale_granularity_mnk=(1, FP8_BLOCK_SIZE, FP8_BLOCK_SIZE),
-        backend="mubin",
+        backend=_MOE_GEMM_BACKEND,
+        alignment_m=_MOE_GEMM_ALIGNMENT_M,
+        num_mp=_MOE_GEMM_NUM_MP,
     )
 
     a2_fp8 = empty_fp8_like_shape((num_routes, half_n), device=device)
     a2_scale = torch.empty((num_routes, half_n // FP8_BLOCK_SIZE), device=device, dtype=torch.float32)
+    use_i32_index = (num_routes * 2 * half_n) < (1 << 31)
     _swiglu7_and_fp8_group128_quant_kernel[(triton.cdiv(num_routes, 8), half_n // FP8_BLOCK_SIZE)](
         mm1_out,
         a2_fp8,
@@ -1364,6 +1442,7 @@ def fp8_mubin_moe_forward(
         SWIGLU_ALPHA=1.702,
         SWIGLU_LIMIT=7.0,
         ROWS_PER_CTA=8,
+        USE_I32_INDEX=use_i32_index,
         num_warps=4,
     )
 
@@ -1377,7 +1456,9 @@ def fp8_mubin_moe_forward(
         major_a_mode="K",
         major_b_mode="K",
         scale_granularity_mnk=(1, FP8_BLOCK_SIZE, FP8_BLOCK_SIZE),
-        backend="mubin",
+        backend=_MOE_GEMM_BACKEND,
+        alignment_m=_MOE_GEMM_ALIGNMENT_M,
+        num_mp=_MOE_GEMM_NUM_MP,
     )
 
     out_flat = torch.empty((m_rows, hidden_size), device=device, dtype=x_heads.dtype)
