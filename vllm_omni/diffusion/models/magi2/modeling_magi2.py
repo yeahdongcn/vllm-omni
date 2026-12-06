@@ -820,9 +820,9 @@ class Magi2PreviewTransformer(nn.Module):
             for index, layer in enumerate(self.block.layers)
             if isinstance(layer.mlp, Magi2MultiHeadMoELayer)
         ]
-        self._sequence_layouts: OrderedDict[tuple[Any, ...], tuple[tuple[torch.Tensor, ...], _SequenceLayout]] = (
-            OrderedDict()
-        )
+        self._sequence_layouts: OrderedDict[
+            tuple[Any, ...], tuple[tuple[torch.Tensor, ...], tuple[Any, ...] | None, _SequenceLayout]
+        ] = OrderedDict()
 
     @property
     def layers(self) -> nn.ModuleList:
@@ -848,6 +848,7 @@ class Magi2PreviewTransformer(nn.Module):
         time_token_sequence: torch.Tensor | None = None,
     ) -> torch.Tensor:
         dispatcher = Magi2SequenceDispatcher()
+        raw_coords, raw_modality = coords_mapping, modality_mapping
         x = dispatcher.dispatch(x)
         coords_mapping = dispatcher.dispatch(coords_mapping)
         modality_mapping = dispatcher.dispatch(modality_mapping)
@@ -857,7 +858,9 @@ class Magi2PreviewTransformer(nn.Module):
         cp_split_sizes = dispatcher.split_sizes
 
         rope, modality_dispatcher, video_indices, audio_indices, text_indices = self._sequence_layout(
-            coords_mapping, modality_mapping
+            coords_mapping,
+            modality_mapping,
+            raw_inputs=(raw_coords, raw_modality, dispatcher.group.rank, tuple(cp_split_sizes)),
         )
 
         hidden_states = self.pre_adapter(x, video_indices, audio_indices, text_indices)
@@ -873,18 +876,25 @@ class Magi2PreviewTransformer(nn.Module):
         output = self.post_adapter(hidden_states, video_indices, audio_indices)
         return dispatcher.undispatch(output)
 
-    def _sequence_layout(self, coords_mapping: torch.Tensor, modality_mapping: torch.Tensor) -> _SequenceLayout:
+    def _sequence_layout(
+        self,
+        coords_mapping: torch.Tensor,
+        modality_mapping: torch.Tensor,
+        *,
+        raw_inputs: tuple[torch.Tensor, torch.Tensor, int, tuple[int, ...]] | None = None,
+    ) -> _SequenceLayout:
         """Return the rope and modality metadata for this rank's tokens.
 
-        The packed coordinates and modalities are rebuilt for every denoising
-        step but stay fixed within a request, so forwards without autograd
-        reuse the metadata while this rank's coordinates, modalities and rope
-        bands are bitwise unchanged.
+        The packed coordinates and modalities stay fixed within a request, so
+        forwards without autograd reuse the metadata while this rank's
+        coordinates, modalities and rope bands are unchanged.
         """
+        import weakref
 
         if torch.is_grad_enabled():
             return self._build_sequence_layout(coords_mapping, modality_mapping)
-        inputs = (coords_mapping, modality_mapping, self.pre_adapter.rope.bands)
+        bands = self.pre_adapter.rope.bands
+        inputs = (coords_mapping, modality_mapping, bands)
         # Inference-mode tensors are only handed back to inference-mode forwards.
         key = (
             torch.is_inference_mode_enabled(),
@@ -894,12 +904,63 @@ class Magi2PreviewTransformer(nn.Module):
             modality_mapping.dtype,
             tuple(modality_mapping.shape),
         )
+
+        def _make_identity_guard() -> tuple[Any, ...] | None:
+            if raw_inputs is None:
+                return None
+            raw_c, raw_m, sp_rank, split_tuple = raw_inputs
+            pack_tok_c = getattr(raw_c, "_magi2_static_pack_token", None)
+            pack_tok_m = getattr(raw_m, "_magi2_static_pack_token", None)
+            has_pack_tok = pack_tok_c is not None and pack_tok_c is pack_tok_m
+            if (raw_c.is_inference() or raw_m.is_inference()) and not has_pack_tok:
+                return None
+            ver_c = None if raw_c.is_inference() else raw_c._version
+            ver_m = None if raw_m.is_inference() else raw_m._version
+            ver_b = None if bands.is_inference() else bands._version
+            return (
+                weakref.ref(raw_c),
+                ver_c,
+                weakref.ref(raw_m),
+                ver_m,
+                weakref.ref(bands),
+                ver_b,
+                pack_tok_c,
+                sp_rank,
+                split_tuple,
+            )
+
+        def _matches_identity_guard(guard: tuple[Any, ...] | None) -> bool:
+            if guard is None or raw_inputs is None:
+                return False
+            raw_c, raw_m, sp_rank, split_tuple = raw_inputs
+            c_ref, ver_c, m_ref, ver_m, b_ref, ver_b, pack_tok, g_rank, g_splits = guard
+            if c_ref() is not raw_c or m_ref() is not raw_m or b_ref() is not bands:
+                return False
+            if g_rank != sp_rank or g_splits != split_tuple:
+                return False
+            if getattr(raw_c, "_magi2_static_pack_token", None) is not pack_tok:
+                return False
+            cur_vc = None if raw_c.is_inference() else raw_c._version
+            cur_vm = None if raw_m.is_inference() else raw_m._version
+            cur_vb = None if bands.is_inference() else bands._version
+            return cur_vc == ver_c and cur_vm == ver_m and cur_vb == ver_b
+
         cached = self._sequence_layouts.get(key)
-        if cached is not None and _same_bits(inputs, cached[0]):
-            self._sequence_layouts.move_to_end(key)
-            return cached[1]
+        if cached is not None:
+            cached_clones, cached_guard, cached_layout = cached
+            if _matches_identity_guard(cached_guard):
+                self._sequence_layouts.move_to_end(key)
+                return cached_layout
+            if _same_bits(inputs, cached_clones):
+                self._sequence_layouts[key] = (cached_clones, _make_identity_guard(), cached_layout)
+                self._sequence_layouts.move_to_end(key)
+                return cached_layout
         layout = self._build_sequence_layout(coords_mapping, modality_mapping)
-        self._sequence_layouts[key] = (tuple(tensor.detach().clone() for tensor in inputs), layout)
+        self._sequence_layouts[key] = (
+            tuple(tensor.detach().clone() for tensor in inputs),
+            _make_identity_guard(),
+            layout,
+        )
         self._sequence_layouts.move_to_end(key)
         while len(self._sequence_layouts) > _MAX_SEQUENCE_LAYOUTS:
             self._sequence_layouts.popitem(last=False)
