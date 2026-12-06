@@ -16,12 +16,13 @@ runtime.
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import IntEnum
 from itertools import chain
-from typing import Literal
+from typing import Any, Literal
 
 import torch
 from einops import rearrange
@@ -540,6 +541,9 @@ class PackedModelInput:
         )
 
 
+_MAX_STATIC_PACK_CACHE = 4
+
+
 class Magi2DataProxy:
     """Convert dense modality tensors to/from the transformer's packed ABI.
 
@@ -553,6 +557,9 @@ class Magi2DataProxy:
         self.config = config or Magi2PreviewDataProxyConfig()
         self.patch_size = self.config.patch_size
         self.t_patch_size = self.config.t_patch_size
+        self._static_pack_cache: OrderedDict[
+            tuple[Any, ...], tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]
+        ] = OrderedDict()
 
     def img2tokens(self, x_t: torch.Tensor) -> torch.Tensor:
         return _patchify_3d(x_t, self.t_patch_size, self.patch_size)
@@ -657,17 +664,57 @@ class Magi2DataProxy:
         packed = SimplePackedData(items)
         # Ascend consumes host lengths; avoid a device round-trip in every layer.
         cu_seqlens_device = torch.device("cpu") if current_omni_platform.is_npu() else data.x_t.device
-        cu_seqlens = packed.cu_seqlen.to(device=cu_seqlens_device, dtype=torch.int32)
+        if torch.is_grad_enabled():
+            coords_mapping = packed.coords_mapping
+            modality_mapping = packed.modality_mapping
+            cu_seqlens = packed.cu_seqlen.to(device=cu_seqlens_device, dtype=torch.int32)
+            max_seqlen = packed.max_seqlen
+        else:
+            static_key = (
+                torch.is_inference_mode_enabled(),
+                batch_size,
+                video_t,
+                video_h,
+                video_w,
+                self.patch_size,
+                self.t_patch_size,
+                self.config.spatial_rope_interpolation,
+                bool(self.config.add_time_token and data.t is not None),
+                tuple(item.audio_feat_len for item in items),
+                tuple(item.txt_feat_len for item in items),
+                tuple(tuple(tuple(fl) for fl in item.ref_image_feat_lens) for item in items),
+                data.x_t.device,
+                data.x_t.dtype,
+                cu_seqlens_device,
+            )
+            cached = self._static_pack_cache.get(static_key)
+            if cached is not None and all(
+                (t.is_inference() or t._version == 0) for t in (cached[0], cached[1], cached[2])
+            ):
+                self._static_pack_cache.move_to_end(static_key)
+                coords_mapping, modality_mapping, cu_seqlens, max_seqlen = cached
+            else:
+                coords_mapping = packed.coords_mapping
+                modality_mapping = packed.modality_mapping
+                cu_seqlens = packed.cu_seqlen.to(device=cu_seqlens_device, dtype=torch.int32)
+                max_seqlen = packed.max_seqlen
+                pack_token = object()
+                object.__setattr__(coords_mapping, "_magi2_static_pack_token", pack_token)
+                object.__setattr__(modality_mapping, "_magi2_static_pack_token", pack_token)
+                self._static_pack_cache[static_key] = (coords_mapping, modality_mapping, cu_seqlens, max_seqlen)
+                while len(self._static_pack_cache) > _MAX_STATIC_PACK_CACHE:
+                    self._static_pack_cache.popitem(last=False)
+
         varlen_handler = VarlenHandler(
             cu_seqlens_q=cu_seqlens,
             cu_seqlens_k=cu_seqlens,
-            max_seqlen_q=packed.max_seqlen,
-            max_seqlen_k=packed.max_seqlen,
+            max_seqlen_q=max_seqlen,
+            max_seqlen_k=max_seqlen,
         )
         return PackedModelInput(
             token_sequence=packed.token_sequence,
-            coords_mapping=packed.coords_mapping,
-            modality_mapping=packed.modality_mapping,
+            coords_mapping=coords_mapping,
+            modality_mapping=modality_mapping,
             varlen_handler=varlen_handler,
             time_token_sequence=packed.time_token_sequence,
             output_layout=packed,

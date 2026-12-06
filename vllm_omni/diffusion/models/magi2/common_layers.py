@@ -54,6 +54,13 @@ class ModalityDispatcher:
         )
         self.group_size_cpu = [int(value) for value in self.group_size.cpu().tolist()]
         self.cu_group_sizes = F.pad(torch.cumsum(self.group_size, dim=0), (1, 0))
+        from .layers.musa.mhc_logits_fused import MHC_BLOCK_T, build_mhc_block_table
+
+        self.mhc_starts, self.mhc_ends, self.mhc_mods = build_mhc_block_table(
+            self.group_size_cpu,
+            block_t=MHC_BLOCK_T,
+            device=modality_mapping.device,
+        )
 
     def dispatch(self, tensor: torch.Tensor) -> list[torch.Tensor]:
         return list(torch.split(tensor, self.group_size_cpu, dim=0))
