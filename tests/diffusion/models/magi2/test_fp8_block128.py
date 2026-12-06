@@ -520,3 +520,30 @@ def test_accelerator_fp8_grouped_linear_and_moe_kernels():
         )
         torch.testing.assert_close(cand_sink_out, ref_sink_out, rtol=0, atol=0)
 
+        # Verify fused mHC single-modality and multi-modality custom ops vs native FP32 reference.
+        from functools import partial
+        from vllm_omni.diffusion.models.magi2.layers.musa.mhc import MHCHandler as MusaMHCHandler
+        from vllm_omni.diffusion.models.magi2.layers.native.mhc import MHCHandler as NativeMHCHandler
+
+        flat_mhc = torch.randn(130, 4 * 256, device=device, dtype=torch.bfloat16)
+        phi_mhc = torch.randn(4 * 256, 24, device=device, dtype=torch.float32) * 0.05
+        mod_map_mhc = torch.tensor([0] * 70 + [1] * 35 + [2] * 25, device=device)
+        disp_mhc = ModalityDispatcher(mod_map_mhc, 3)
+
+        for n_mod in (1, 3):
+            norm_mhc = MultiModalityRMSNorm(4 * 256, num_modality=n_mod, out_dtype=torch.float32).to(device)
+            with torch.no_grad():
+                norm_mhc.weight.normal_(0, 0.1)
+            ref_h = NativeMHCHandler(4, 256)
+            ref_h.fp32_stream_contractions = True
+            musa_h = MusaMHCHandler(4, 256)
+            assert musa_h.fused_logits
+            norm_fn = partial(norm_mhc, modality_dispatcher=disp_mhc)
+            with torch.no_grad():
+                ref_pre, ref_post, ref_res = ref_h.compute_logits(flat_mhc, norm_fn, phi_mhc)
+                cand_pre, cand_post, cand_res = musa_h.compute_logits(flat_mhc, norm_fn, phi_mhc)
+            torch.testing.assert_close(cand_pre, ref_pre, rtol=1e-3, atol=5e-4)
+            torch.testing.assert_close(cand_post, ref_post, rtol=1e-3, atol=5e-4)
+            torch.testing.assert_close(cand_res, ref_res, rtol=1e-3, atol=5e-4)
+
+
