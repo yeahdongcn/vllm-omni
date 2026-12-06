@@ -228,7 +228,11 @@ def _make_model_tag(base_tag: str) -> Callable[[object], str]:
 
 
 def _make_config_patch(
-    settings: Magi2CompilerSettings, *, enable_cpu_offload: bool, with_splitting_ops: bool
+    settings: Magi2CompilerSettings,
+    *,
+    enable_cpu_offload: bool,
+    with_splitting_ops: bool,
+    allow_cudagraph: bool = True,
 ) -> Callable[[Any], Any]:
     _, _, CompileMode, CudaGraphMode, OffloadConfig, OffloadPolicy = _import_magi_compiler()
 
@@ -237,7 +241,9 @@ def _make_config_patch(
         if settings.inductor_backend is not None:
             conf.backend = settings.inductor_backend
         conf.aot = settings.aot
-        if enable_cpu_offload and settings.cudagraph_mode != "NONE":
+        if not allow_cudagraph:
+            conf.cudagraph_mode = CudaGraphMode.NONE
+        elif enable_cpu_offload and settings.cudagraph_mode != "NONE":
             logger.warning(
                 "Disabling cudagraph_mode=%s on CPU-offloaded MAGI-2 block; OffloadExecutor streams weights per step.",
                 settings.cudagraph_mode,
@@ -268,10 +274,21 @@ def _make_config_patch(
 
 
 def _configure_emulate_precision_casts(options: Mapping[str, Any] | None) -> None:
-    if options and options.get("emulate_precision_casts"):
-        import torch._inductor.config as inductor_config
+    import torch._inductor.config as inductor_config
 
+    if options and options.get("emulate_precision_casts"):
         inductor_config.emulate_precision_casts = True
+    if hasattr(torch, "musa") and torch.musa.is_available() and "MAGI_MUSA_POINTWISE_AUTOTUNE" not in os.environ:
+        os.environ["MAGI_MUSA_POINTWISE_AUTOTUNE"] = "1"
+        inductor_config.triton.autotune_pointwise = True
+        try:
+            from magi_compiler.platforms import get_current_platform
+
+            plat = get_current_platform()
+            if plat.is_musa():
+                plat.runtime_pointwise_autotune = True
+        except Exception:
+            pass
 
 
 class _RegionModule(nn.Module):
@@ -297,12 +314,17 @@ def _select_dynamic_dims(named_tensors: Mapping[str, torch.Tensor]) -> dict[str,
 
 
 def _dispatcher_tensor_map(dispatcher: ModalityDispatcher) -> dict[str, torch.Tensor]:
-    return {
+    mapping = {
         "modality_dispatcher.modality_mapping": dispatcher.modality_mapping,
         "modality_dispatcher.permute_mapping": dispatcher.permute_mapping,
         "modality_dispatcher.inv_permute_mapping": dispatcher.inv_permute_mapping,
         "modality_dispatcher.permuted_modality_mapping": dispatcher.permuted_modality_mapping,
     }
+    for attr in ("mhc_starts", "mhc_ends", "mhc_mods"):
+        val = getattr(dispatcher, attr, None)
+        if isinstance(val, torch.Tensor):
+            mapping[f"modality_dispatcher.{attr}"] = val
+    return mapping
 
 
 @contextmanager
@@ -343,8 +365,16 @@ def _wrap_lazy_region(
     magi_compile, *_ = _import_magi_compiler()
     tag_fn = _make_model_tag(tag_name)
     holder: list[Any] = []
+    warm_ready = False
+    cached_topo_suffix: str | None = None
 
     def _invoker(*args: Any) -> Any:
+        nonlocal warm_ready, cached_topo_suffix
+        if warm_ready:
+            call_args = flatten_args(*args) if flatten_args is not None else args
+            with _scoped_magi_topology_key(cached_topo_suffix):
+                result = holder[0](*call_args)
+            return repack_output(result) if repack_output is not None else result
         dyn_tensors = extract_dyn_tensors(*args)
         if any(t.ndim >= 1 and t.shape[0] == 0 for t in dyn_tensors.values()):
             return fallback_fn(*args)
@@ -360,6 +390,9 @@ def _wrap_lazy_region(
         topo_suffix = None if dynamic else _shape_topology_suffix(dyn_tensors)
         with _scoped_magi_topology_key(topo_suffix):
             result = holder[0](*call_args)
+        if not dynamic:
+            cached_topo_suffix = topo_suffix
+            warm_ready = True
         return repack_output(result) if repack_output is not None else result
 
     return _invoker
@@ -367,7 +400,9 @@ def _wrap_lazy_region(
 
 def _wrap_pre_adapter_region(pre_adapter: nn.Module, settings: Magi2CompilerSettings, *, dynamic: bool = True) -> None:
     orig = pre_adapter.forward
-    patch = _make_config_patch(settings, enable_cpu_offload=False, with_splitting_ops=False)
+    patch = _make_config_patch(
+        settings, enable_cpu_offload=False, with_splitting_ops=False, allow_cudagraph=False
+    )
 
     def _fwd(self: _RegionModule, packed: torch.Tensor, v_idx: torch.Tensor, a_idx: torch.Tensor, t_idx: torch.Tensor):
         return self._forward_impl(packed, v_idx, a_idx, t_idx)
@@ -384,7 +419,9 @@ def _wrap_pre_adapter_region(pre_adapter: nn.Module, settings: Magi2CompilerSett
 
 def _wrap_post_adapter_region(post_adapter: nn.Module, settings: Magi2CompilerSettings, *, dynamic: bool = True) -> None:
     orig = post_adapter.forward
-    patch = _make_config_patch(settings, enable_cpu_offload=False, with_splitting_ops=False)
+    patch = _make_config_patch(
+        settings, enable_cpu_offload=False, with_splitting_ops=False, allow_cudagraph=False
+    )
 
     def _fwd(self: _RegionModule, hidden_states: torch.Tensor, v_idx: torch.Tensor, a_idx: torch.Tensor):
         return self._forward_impl(hidden_states, v_idx, a_idx)
@@ -617,6 +654,9 @@ def _build_offloaded_layer_slice(
             "permute_mapping": 0,
             "inv_permute_mapping": 0,
             "permuted_modality_mapping": 0,
+            "mhc_starts": 0,
+            "mhc_ends": 0,
+            "mhc_mods": 0,
         }
     )
     config_patch = _make_config_patch(settings, enable_cpu_offload=enable_cpu_offload, with_splitting_ops=True)
@@ -638,6 +678,9 @@ def _build_offloaded_layer_slice(
             inv_permute_mapping: torch.Tensor,
             permuted_modality_mapping: torch.Tensor,
             group_size: torch.Tensor,
+            mhc_starts: torch.Tensor,
+            mhc_ends: torch.Tensor,
+            mhc_mods: torch.Tensor,
             group_size_cpu: list[int],
             num_modalities: int,
         ) -> torch.Tensor:
@@ -648,6 +691,9 @@ def _build_offloaded_layer_slice(
                 num_modalities,
                 group_size=group_size,
                 permuted_modality_mapping=permuted_modality_mapping,
+                mhc_starts=mhc_starts,
+                mhc_ends=mhc_ends,
+                mhc_mods=mhc_mods,
             )
             if permute_io:
                 hidden_states = light.permute(hidden_states)
@@ -664,6 +710,17 @@ def _build_offloaded_layer_slice(
             cp_split_sizes: list[int] | torch.Tensor,
         ) -> torch.Tensor:
             groups = list(modality_dispatcher.group_size_cpu)
+            mhc_starts = getattr(modality_dispatcher, "mhc_starts", None)
+            mhc_ends = getattr(modality_dispatcher, "mhc_ends", None)
+            mhc_mods = getattr(modality_dispatcher, "mhc_mods", None)
+            if mhc_starts is None or mhc_ends is None or mhc_mods is None:
+                from .layers.musa.mhc_logits_fused import MHC_BLOCK_T, build_mhc_block_table
+
+                mhc_starts, mhc_ends, mhc_mods = build_mhc_block_table(
+                    groups,
+                    block_t=MHC_BLOCK_T,
+                    device=hidden_states.device,
+                )
             topo_suffix = (
                 f"s{hidden_states.shape[0]}_g{'_'.join(map(str, groups))}" if use_static_topology else None
             )
@@ -675,6 +732,9 @@ def _build_offloaded_layer_slice(
                     modality_dispatcher.inv_permute_mapping,
                     modality_dispatcher.permuted_modality_mapping,
                     modality_dispatcher.group_size,
+                    mhc_starts,
+                    mhc_ends,
+                    mhc_mods,
                     groups,
                     int(modality_dispatcher.num_modalities),
                 )
@@ -810,6 +870,9 @@ def maybe_compile_magi2_transformer(
         _disable_triton_sinkhorn_if_cpu_only(transformer.block.layers)
         _wrap_pre_adapter_region(transformer.pre_adapter, resolved, dynamic=dynamic)
         _wrap_post_adapter_region(transformer.post_adapter, resolved, dynamic=dynamic)
+        for module in transformer.block.modules():
+            if hasattr(module, "prepare_bf16_weights") and callable(module.prepare_bf16_weights):
+                module.prepare_bf16_weights()
         for layer in transformer.block.layers:
             install_layer_boundary_ops(layer, pass_moe_weights=False)
         whole_block = _build_offloaded_layer_slice(
