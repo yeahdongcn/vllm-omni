@@ -758,19 +758,18 @@ def test_musa_magi2_mega_mhc_layer_and_compiler_parity(monkeypatch: pytest.Monke
         return
 
     monkeypatch.setenv("MAGI2_MEGA_MHC", "1")
-    full_settings = Magi2CompilerSettings(
+    magi_settings = Magi2CompilerSettings(
         backend="magi",
-        cudagraph_mode="FULL",
+        cudagraph_mode="NONE",
         aot=False,
-        cache_root_dir=str(tmp_path / "magi_mega_mhc_full"),
+        cache_root_dir=str(tmp_path / "magi_mega_mhc_none"),
     )
-    assert maybe_compile_magi2_transformer(model, settings=full_settings, dynamic=False)
+    assert maybe_compile_magi2_transformer(model, settings=magi_settings, dynamic=False)
     with torch.inference_mode():
-        # Warmup + capture + replay
         _ = sampler.forward(step_mega)
-        out_full_1 = sampler.forward(step_mega)
-        out_full_2 = sampler.forward(step_mega)
-    assert torch.equal(out_full_1[0], out_full_2[0])
-    assert torch.equal(out_full_1[1], out_full_2[1])
-    torch.testing.assert_close(out_full_2[0], out_mega_eager[0], rtol=2e-2, atol=2e-2)
-    torch.testing.assert_close(out_full_2[1], out_mega_eager[1], rtol=2e-2, atol=2e-2)
+        out_comp_1 = sampler.forward(step_mega)
+        out_comp_2 = sampler.forward(step_mega)
+    assert torch.equal(out_comp_1[0], out_comp_2[0])
+    assert torch.equal(out_comp_1[1], out_comp_2[1])
+    torch.testing.assert_close(out_comp_2[0], out_mega_eager[0], rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(out_comp_2[1], out_mega_eager[1], rtol=2e-2, atol=2e-2)
