@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable
+from typing import Any
 
 import torch
 
@@ -194,3 +195,75 @@ class MHCHandler:
         expected = (self.num_streams, self.hidden_size)
         if tensor.ndim != 3 or tensor.shape[1:] != expected:
             raise ValueError(f"expected mHC tensor [tokens,{expected[0]},{expected[1]}], got {tuple(tensor.shape)}")
+
+    def try_mega_mhc_pre(
+        self,
+        streams: torch.Tensor,
+        mhc_norm: Any,
+        phi_fused: torch.Tensor,
+        alpha_pre: torch.Tensor,
+        bias_pre: torch.Tensor,
+        alpha_post: torch.Tensor,
+        bias_post: torch.Tensor,
+        alpha_res: torch.Tensor,
+        bias_res: torch.Tensor,
+        modality_dispatcher: Any,
+        *,
+        branch_norm: Any | None = None,
+    ) -> tuple[MHCTensorTuple, torch.Tensor, bool] | None:
+        del (
+            streams,
+            mhc_norm,
+            phi_fused,
+            alpha_pre,
+            bias_pre,
+            alpha_post,
+            bias_post,
+            alpha_res,
+            bias_res,
+            modality_dispatcher,
+            branch_norm,
+        )
+        return None
+
+    def try_mega_mhc_fused_post_pre(
+        self,
+        branch_output: torch.Tensor,
+        streams: torch.Tensor,
+        prev_state: MHCTensorTuple,
+        mhc_norm: Any,
+        phi_fused: torch.Tensor,
+        alpha_pre: torch.Tensor,
+        bias_pre: torch.Tensor,
+        alpha_post: torch.Tensor,
+        bias_post: torch.Tensor,
+        alpha_res: torch.Tensor,
+        bias_res: torch.Tensor,
+        modality_dispatcher: Any,
+    ) -> tuple[torch.Tensor, MHCTensorTuple, torch.Tensor] | None:
+        del (
+            branch_output,
+            streams,
+            prev_state,
+            mhc_norm,
+            phi_fused,
+            alpha_pre,
+            bias_pre,
+            alpha_post,
+            bias_post,
+            alpha_res,
+            bias_res,
+            modality_dispatcher,
+        )
+        return None
+
+    def try_mega_mhc_post_mix(
+        self,
+        branch_output: torch.Tensor,
+        streams: torch.Tensor,
+        prev_state: MHCTensorTuple,
+        mhc_norm: Any,
+        modality_dispatcher: Any,
+    ) -> torch.Tensor | None:
+        del branch_output, streams, prev_state, mhc_norm, modality_dispatcher
+        return None

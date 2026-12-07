@@ -170,8 +170,10 @@ class Magi2Attention(nn.Module):
         hidden_states: torch.Tensor,
         rope: torch.Tensor,
         modality_dispatcher: ModalityDispatcher,
+        *,
+        pre_normalized: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        normalized = self.pre_norm(hidden_states, modality_dispatcher)
+        normalized = hidden_states if pre_normalized else self.pre_norm(hidden_states, modality_dispatcher)
         gates = self.linear_g(normalized, modality_dispatcher)
         qkv = self.linear_qkv(normalized, modality_dispatcher)
         q, k, v = torch.split(qkv, (self.q_size, self.kv_size, self.kv_size), dim=-1)
@@ -612,7 +614,23 @@ class Magi2TransformerLayer(nn.Module):
         output: torch.Tensor,
         branch: str,
         logits: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+        modality_dispatcher: ModalityDispatcher | None = None,
     ) -> torch.Tensor:
+        if modality_dispatcher is not None:
+            mega_post = self.mhc_handler.try_mega_mhc_post_mix(
+                output,
+                streams,
+                logits,
+                self.mhc_norm,
+                modality_dispatcher,
+            )
+            if mega_post is not None:
+                return mega_post
+        if logits[0].ndim == 0:
+            _, post_mix, comb_mix_t = logits
+            post = post_mix.to(streams.dtype)
+            residual = comb_mix_t.transpose(-1, -2).to(streams.dtype)
+            return self.mhc_handler.hyper_connect(streams, output, post, residual)
         _, post_logits, residual_logits = logits
         post, residual = self.mhc_handler.compute_post_residual(
             (
@@ -639,6 +657,28 @@ class Magi2TransformerLayer(nn.Module):
         modality_dispatcher: ModalityDispatcher,
     ) -> tuple[torch.Tensor, MHCTensorTuple, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         streams = hidden_states.reshape(hidden_states.shape[0], self.config.mhc.num_streams, self.config.hidden_size)
+        mega_pre = self.mhc_handler.try_mega_mhc_pre(
+            streams,
+            self.mhc_norm,
+            self.mhc_phi_fused_attn,
+            self.mhc_alpha_pre_attn,
+            self.mhc_bias_pre_attn,
+            self.mhc_alpha_post_attn,
+            self.mhc_bias_post_attn,
+            self.mhc_alpha_res_attn,
+            self.mhc_bias_res_attn,
+            modality_dispatcher,
+            branch_norm=self.attention.pre_norm,
+        )
+        if mega_pre is not None:
+            attention_state, attention_input, pre_normalized = mega_pre
+            q, k, v, gates = self.attention.project(
+                attention_input,
+                rope,
+                modality_dispatcher,
+                pre_normalized=pre_normalized,
+            )
+            return streams, attention_state, q, k, v, gates
         attention_logits = self._branch_logits(streams, "attn", modality_dispatcher)
         attention_input = self._branch_input(streams, "attn", attention_logits)
         q, k, v, gates = self.attention.project(attention_input, rope, modality_dispatcher)
@@ -653,7 +693,23 @@ class Magi2TransformerLayer(nn.Module):
         modality_dispatcher: ModalityDispatcher,
     ) -> tuple[torch.Tensor, MHCTensorTuple, torch.Tensor]:
         attention_output = self.attention.output(attention, gates, modality_dispatcher)
-        streams = self._connect(streams, attention_output, "attn", attention_logits)
+        mega_mid = self.mhc_handler.try_mega_mhc_fused_post_pre(
+            attention_output,
+            streams,
+            attention_logits,
+            self.mhc_norm,
+            self.mhc_phi_fused_mlp,
+            self.mhc_alpha_pre_mlp,
+            self.mhc_bias_pre_mlp,
+            self.mhc_alpha_post_mlp,
+            self.mhc_bias_post_mlp,
+            self.mhc_alpha_res_mlp,
+            self.mhc_bias_res_mlp,
+            modality_dispatcher,
+        )
+        if mega_mid is not None:
+            return mega_mid
+        streams = self._connect(streams, attention_output, "attn", attention_logits, modality_dispatcher)
         mlp_logits = self._branch_logits(streams, "mlp", modality_dispatcher)
         return streams, mlp_logits, self._branch_input(streams, "mlp", mlp_logits)
 
@@ -668,7 +724,13 @@ class Magi2TransformerLayer(nn.Module):
         streams, mlp_logits, mlp_input = self._mlp_input(
             streams, attention, gates, attention_logits, modality_dispatcher
         )
-        streams = self._connect(streams, self.mlp(mlp_input, modality_dispatcher), "mlp", mlp_logits)
+        streams = self._connect(
+            streams,
+            self.mlp(mlp_input, modality_dispatcher),
+            "mlp",
+            mlp_logits,
+            modality_dispatcher,
+        )
         return streams.reshape(streams.shape[0], -1)
 
     def _moe_input(
@@ -694,7 +756,7 @@ class Magi2TransformerLayer(nn.Module):
         modality_dispatcher: ModalityDispatcher,
     ) -> torch.Tensor:
         mlp_output = self.mlp.combine(normalized, routed, modality_dispatcher)
-        streams = self._connect(streams, mlp_output, "mlp", mlp_logits)
+        streams = self._connect(streams, mlp_output, "mlp", mlp_logits, modality_dispatcher)
         return streams.reshape(streams.shape[0], -1)
 
     def forward(

@@ -17,12 +17,18 @@ within ``~1e-4`` max error while running ~2.5x faster and preserving bit-exact `
 
 from __future__ import annotations
 
+import weakref
 from collections import OrderedDict
 from collections.abc import Sequence
-import weakref
 
 import torch
 from vllm.triton_utils import HAS_TRITON, tl, triton
+
+from .mega_mhc_ops import (
+    is_mate_mega_mhc_enabled,
+    mate_mhc_logits_multi_mod,
+    mate_mhc_logits_single_mod,
+)
 
 try:
     from magi_compiler.api import magi_register_custom_op as _magi_register_custom_op
@@ -287,9 +293,17 @@ def _mhc_logits_single_mod_impl(
     num_tokens = flattened.shape[0]
     k_dim = num_streams * hidden
     j_cols = 2 * num_streams + num_streams * num_streams
-    out = torch.empty((num_tokens, j_cols), device=flattened.device, dtype=torch.float32)
     if num_tokens == 0:
-        return out
+        return torch.empty((0, j_cols), device=flattened.device, dtype=torch.float32)
+    if (
+        is_mate_mega_mhc_enabled()
+        and flattened.device.type == "musa"
+        and flattened.dtype is torch.bfloat16
+        and k_dim >= 64
+        and k_dim % 16 == 0
+    ):
+        return mate_mhc_logits_single_mod(flattened, weight, phi_fused, eps=eps)
+    out = torch.empty((num_tokens, j_cols), device=flattened.device, dtype=torch.float32)
     x = flattened if flattened.stride(-1) == 1 else flattened.contiguous()
     eff_hi, eff_lo, _, jp = prepare_mhc_logits_params(weight, phi_fused, 1, num_streams, hidden)
     block_k, num_warps, num_stages = _select_mhc_launch_cfg(k_dim)
@@ -345,9 +359,17 @@ def _mhc_logits_multi_mod_impl(
     num_tokens = flattened.shape[0]
     k_dim = num_streams * hidden
     j_cols = 2 * num_streams + num_streams * num_streams
-    out = torch.empty((num_tokens, j_cols), device=flattened.device, dtype=torch.float32)
     if num_tokens == 0 or starts.numel() == 0:
-        return out
+        return torch.empty((num_tokens, j_cols), device=flattened.device, dtype=torch.float32)
+    if (
+        is_mate_mega_mhc_enabled()
+        and flattened.device.type == "musa"
+        and flattened.dtype is torch.bfloat16
+        and k_dim >= 64
+        and k_dim % 16 == 0
+    ):
+        return mate_mhc_logits_multi_mod(flattened, weight, phi_fused, starts, ends, mods, eps=eps)
+    out = torch.empty((num_tokens, j_cols), device=flattened.device, dtype=torch.float32)
     x = flattened if flattened.stride(-1) == 1 else flattened.contiguous()
     eff_hi, eff_lo, _, jp = prepare_mhc_logits_params(weight, phi_fused, num_modality, num_streams, hidden)
     block_k, num_warps, num_stages = _select_mhc_launch_cfg(k_dim)
