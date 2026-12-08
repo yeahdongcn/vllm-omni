@@ -51,7 +51,9 @@ pytestmark = [pytest.mark.diffusion, pytest.mark.core_model]
 def _quantize_weight_block128(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Quantize a 2D or 3D weight tensor using the exact block-128 true-division rule."""
     *prefix, r, c = weight.shape
-    blk = weight.to(torch.float32).reshape(*prefix, r // FP8_BLOCK_SIZE, FP8_BLOCK_SIZE, c // FP8_BLOCK_SIZE, FP8_BLOCK_SIZE)
+    blk = weight.to(torch.float32).reshape(
+        *prefix, r // FP8_BLOCK_SIZE, FP8_BLOCK_SIZE, c // FP8_BLOCK_SIZE, FP8_BLOCK_SIZE
+    )
     amax = blk.abs().amax(dim=(-3, -1))
     scale_inv = (amax / FP8_E4M3_MAX).clamp(min=1e-12).contiguous()
     w_fp8 = (
@@ -547,3 +549,110 @@ def test_accelerator_fp8_grouped_linear_and_moe_kernels():
             torch.testing.assert_close(cand_res, ref_res, rtol=1e-3, atol=5e-4)
 
 
+def test_musa_fused_moe_w13_swiglu_and_musagraph(monkeypatch):
+    device = _accelerator_device()
+    if device is None or device.type != "musa":
+        pytest.skip("requires MUSA accelerator")
+
+    import vllm_omni.diffusion.models.magi2.fp8_block128 as fp8_mod
+    from vllm_omni.diffusion.models.magi2.fp8_block128 import (
+        can_use_fused_moe_w13_swiglu,
+        fp8_mubin_moe_forward,
+    )
+
+    if fp8_mod._mate_ragged_m_moe_gemm_swiglu_8bit is None:
+        pytest.skip("requires MATE ragged_m_moe_gemm_swiglu_8bit")
+
+    torch.manual_seed(321)
+    moe_cfg = Magi2MultiHeadMoEConfig(
+        hidden_size=3 * 256,
+        num_heads=3,
+        num_experts=8,
+        top_k=2,
+        expert_intermediate_size=256,
+        params_dtype=torch.bfloat16,
+        fp8_block128=True,
+    )
+    moe = CudaMagi2MultiHeadMoE(moe_cfg, ep_group=Magi2ParallelGroup(None, 1, 0))
+    total_e = moe.local_flatten_num_experts
+    wg_q, wg_s = _quantize_weight_block128(torch.randn(total_e, 256, 256, dtype=torch.bfloat16) * 0.25)
+    wu_q, wu_s = _quantize_weight_block128(torch.randn(total_e, 256, 256, dtype=torch.bfloat16) * 0.25)
+    wd_q, wd_s = _quantize_weight_block128(torch.randn(total_e, 256, 256, dtype=torch.bfloat16) * 0.25)
+    with torch.no_grad():
+        moe.gate.normal_(0, 0.2)
+        moe.router.expert_bias.zero_()
+        moe.router.expert_bias_ema.zero_()
+        moe.W_gate.view(torch.uint8).copy_(wg_q.view(torch.uint8))
+        moe.W_up.view(torch.uint8).copy_(wu_q.view(torch.uint8))
+        moe.W_down.view(torch.uint8).copy_(wd_q.view(torch.uint8))
+        moe.W_gate_scale_inv.copy_(wg_s)
+        moe.W_up_scale_inv.copy_(wu_s)
+        moe.W_down_scale_inv.copy_(wd_s)
+
+    moe = moe.to(device)
+    moe.prepare_fp8_owned_layout()
+    banks = moe._get_owned_fp8_banks()
+    assert banks is not None
+    packed_w13, packed_w13_s, w2_nt, w2_nt_s = banks
+
+    x_heads = torch.randn(48, 3, 256, device=device, dtype=torch.bfloat16)
+    probs, indices = moe._route(x_heads)
+    gather_ids, sorted_probs, offsets = global_sort_routes(probs, indices, moe.num_experts)
+    ref_moe = torch_fp8_mh_moe_forward(
+        x_heads,
+        gather_ids,
+        sorted_probs,
+        offsets,
+        moe.W_gate,
+        moe.W_gate_scale_inv,
+        moe.W_up,
+        moe.W_up_scale_inv,
+        moe.W_down,
+        moe.W_down_scale_inv,
+        swiglu7_pair,
+    )
+    rw, rids = moe._route_token_major_fp8(x_heads)
+
+    monkeypatch.setenv("MAGI2_FUSED_MOE_W13", "1")
+    assert can_use_fused_moe_w13_swiglu(x_heads, packed_w13)
+    out_fused = fp8_mubin_moe_forward(
+        x_heads, rw, rids, packed_w13, packed_w13_s, w2_nt, w2_nt_s, moe._get_fp8_mubin_buffers(device)
+    )
+
+    monkeypatch.setenv("MAGI2_FUSED_MOE_W13", "0")
+    assert not can_use_fused_moe_w13_swiglu(x_heads, packed_w13)
+    out_unfused = fp8_mubin_moe_forward(
+        x_heads, rw, rids, packed_w13, packed_w13_s, w2_nt, w2_nt_s, moe._get_fp8_mubin_buffers(device)
+    )
+
+    assert _rel_l1(out_fused, ref_moe) < 0.015
+    assert _rel_l1(out_unfused, ref_moe) < 0.015
+    assert _rel_l1(out_fused, out_unfused) < 0.015
+    cos_ab = torch.nn.functional.cosine_similarity(
+        out_fused.float().flatten(), out_unfused.float().flatten(), dim=0
+    ).item()
+    assert cos_ab > 0.9995
+
+    # Older MATE builds without ragged_m_moe_gemm_swiglu_8bit fall back cleanly.
+    monkeypatch.setenv("MAGI2_FUSED_MOE_W13", "1")
+    with monkeypatch.context() as mp_ctx:
+        mp_ctx.setattr(fp8_mod, "_mate_ragged_m_moe_gemm_swiglu_8bit", None)
+        assert not can_use_fused_moe_w13_swiglu(x_heads, packed_w13)
+        out_fallback = fp8_mubin_moe_forward(
+            x_heads, rw, rids, packed_w13, packed_w13_s, w2_nt, w2_nt_s, moe._get_fp8_mubin_buffers(device)
+        )
+        torch.testing.assert_close(out_fallback, out_unfused, rtol=1e-3, atol=1e-3)
+
+    # MUSAGraph stream capture and replay on the fused Stage-1 path.
+    static_x = x_heads.clone()
+    mubin_bufs = moe._get_fp8_mubin_buffers(device)
+    _ = fp8_mubin_moe_forward(static_x, rw, rids, packed_w13, packed_w13_s, w2_nt, w2_nt_s, mubin_bufs)
+    torch.musa.synchronize()
+    g = torch.musa.MUSAGraph()
+    with torch.musa.graph(g):
+        graph_out = fp8_mubin_moe_forward(static_x, rw, rids, packed_w13, packed_w13_s, w2_nt, w2_nt_s, mubin_bufs)
+    static_x.copy_(torch.randn_like(static_x))
+    g.replay()
+    torch.musa.synchronize()
+    eager_replay = fp8_mubin_moe_forward(static_x, rw, rids, packed_w13, packed_w13_s, w2_nt, w2_nt_s, mubin_bufs)
+    torch.testing.assert_close(graph_out, eager_replay, rtol=1e-3, atol=1e-3)

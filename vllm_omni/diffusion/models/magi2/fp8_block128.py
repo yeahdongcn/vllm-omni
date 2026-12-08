@@ -37,6 +37,13 @@ except Exception:
     _mate_ragged_m_moe_gemm_8bit = None
 
 try:
+    from mate.gemm import (
+        ragged_m_moe_gemm_swiglu_8bit as _mate_ragged_m_moe_gemm_swiglu_8bit,
+    )
+except Exception:
+    _mate_ragged_m_moe_gemm_swiglu_8bit = None
+
+try:
     from triton.language.extra import libdevice as _tl_libdevice
 except Exception:
     _tl_libdevice = None
@@ -57,6 +64,8 @@ _ALIGN_ENV = os.environ.get("MAGI2_FP8_MOE_ALIGNMENT_M")
 _NUM_MP_ENV = os.environ.get("MAGI2_FP8_MOE_NUM_MP")
 _MOE_GEMM_ALIGNMENT_M = int(_ALIGN_ENV) if _ALIGN_ENV else None
 _MOE_GEMM_NUM_MP = int(_NUM_MP_ENV) if _NUM_MP_ENV else None
+_MAX_FUSED_MOE_W13_EXPERTS = 4096
+_MUSA_MP31_CACHE: dict[int, bool] = {}
 
 
 @dataclass(frozen=True)
@@ -95,9 +104,7 @@ def resolve_magi2_fp8_config(
             requested_quant = str(od_config.quantization)
 
     if requested_quant is not None and requested_quant not in ("fp8", "fp8_block128"):
-        raise ValueError(
-            f"MAGI-2 Preview only supports W8A8 'fp8' (block-128) quantization; got {requested_quant!r}."
-        )
+        raise ValueError(f"MAGI-2 Preview only supports W8A8 'fp8' (block-128) quantization; got {requested_quant!r}.")
 
     disk_cfg: dict[str, Any] | None = None
     if checkpoint_root is not None:
@@ -155,7 +162,11 @@ def empty_fp8_like_shape(
 
     if device is not None and str(device) == "meta":
         return torch.empty(shape, dtype=torch.float8_e4m3fn, device="meta")
-    buf = torch.zeros(shape, dtype=torch.uint8, device=device) if zero else torch.empty(shape, dtype=torch.uint8, device=device)
+    buf = (
+        torch.zeros(shape, dtype=torch.uint8, device=device)
+        if zero
+        else torch.empty(shape, dtype=torch.uint8, device=device)
+    )
     return buf.view(torch.float8_e4m3fn)
 
 
@@ -293,12 +304,7 @@ def _fp8_block128_linear_impl(
 
     # Portable W8A8 dynamic-128 reference for CPU / non-MUSA tests.
     x_q, x_s = quantize_activation_per_token_group128_torch(x_2d, group_size=FP8_BLOCK_SIZE)
-    x_deq = (
-        x_q.to(torch.float32)
-        .view(m, k // FP8_BLOCK_SIZE, FP8_BLOCK_SIZE)
-        .mul(x_s.unsqueeze(-1))
-        .reshape(m, k)
-    )
+    x_deq = x_q.to(torch.float32).view(m, k // FP8_BLOCK_SIZE, FP8_BLOCK_SIZE).mul(x_s.unsqueeze(-1)).reshape(m, k)
     w_deq = dequantize_fp8_block128(weight_fp8, weight_scale_inv, out_dtype=torch.float32)
     return F.linear(x_deq, w_deq).to(out_dtype)
 
@@ -393,8 +399,7 @@ def _fp8_block128_grouped_linear_impl(
         raise ValueError(f"Expected {num_groups} group sizes, got {len(splits)}")
     parts = torch.split(x_2d, splits, dim=0)
     outs = [
-        _fp8_block128_linear_impl(parts[idx], weight_fp8_3d[idx], weight_scale_inv_3d[idx])
-        for idx in range(num_groups)
+        _fp8_block128_linear_impl(parts[idx], weight_fp8_3d[idx], weight_scale_inv_3d[idx]) for idx in range(num_groups)
     ]
     return torch.cat(outs, dim=0)
 
@@ -717,7 +722,9 @@ def _fused_moe_fp8_gate_up_quant_kernel(
     a_rows = offs_token // top_k
     a_ptrs = a_ptr + (a_rows[:, None] * stride_am + offs_k[None, :] * stride_ak)
     wg_ptrs = w13_ptr + off_experts * stride_we + (offs_k[:, None] * stride_wk + offs_hn[None, :] * stride_wn)
-    wu_ptrs = w13_ptr + off_experts * stride_we + (offs_k[:, None] * stride_wk + (half_N + offs_hn[None, :]) * stride_wn)
+    wu_ptrs = (
+        w13_ptr + off_experts * stride_we + (offs_k[:, None] * stride_wk + (half_N + offs_hn[None, :]) * stride_wn)
+    )
 
     n_block_idx = (pid_n * BLOCK_HALF_N) // group_n
     up_n_block_idx = (half_N + pid_n * BLOCK_HALF_N) // group_n
@@ -1292,6 +1299,21 @@ def _moe_unpermute_weighted_sum_kernel(
     )
 
 
+def _is_musa_mp31_or_newer(device: torch.device) -> bool:
+    if device.type != "musa":
+        return False
+    musa = getattr(torch, "musa", None)
+    if musa is None or not musa.is_available():
+        return False
+    idx = musa.current_device() if device.index is None else int(device.index)
+    cached = _MUSA_MP31_CACHE.get(idx)
+    if cached is None:
+        major, minor = musa.get_device_capability(idx)
+        cached = (int(major) * 10 + int(minor)) >= 31
+        _MUSA_MP31_CACHE[idx] = cached
+    return cached
+
+
 def can_use_fp8_mubin_moe(
     x_heads: torch.Tensor,
     packed_w13: torch.Tensor,
@@ -1310,6 +1332,22 @@ def can_use_fp8_mubin_moe(
         and half_n >= FP8_BLOCK_SIZE
         and half_n % FP8_BLOCK_SIZE == 0
     )
+
+
+def can_use_fused_moe_w13_swiglu(
+    x_heads: torch.Tensor,
+    packed_w13: torch.Tensor,
+) -> bool:
+    if _mate_ragged_m_moe_gemm_swiglu_8bit is None:
+        return False
+    if not _env_bool("MAGI2_FUSED_MOE_W13", True):
+        return False
+    if not can_use_fp8_mubin_moe(x_heads, packed_w13):
+        return False
+    num_experts = packed_w13.shape[0]
+    if not (0 < num_experts <= _MAX_FUSED_MOE_W13_EXPERTS):
+        return False
+    return _is_musa_mp31_or_newer(x_heads.device)
 
 
 def fp8_mubin_moe_forward(
@@ -1414,37 +1452,50 @@ def fp8_mubin_moe_forward(
         num_warps=4,
     )
 
-    mm1_out = torch.empty((num_routes, 2 * half_n), device=device, dtype=x_heads.dtype)
-    _mate_ragged_m_moe_gemm_8bit(
-        (a1_perm, a1s_perm),
-        (packed_w13, packed_w13_scale),
-        counts_buf,
-        mm1_out,
-        gemm_mode="per_expert",
-        major_a_mode="K",
-        major_b_mode="K",
-        scale_granularity_mnk=(1, FP8_BLOCK_SIZE, FP8_BLOCK_SIZE),
-        backend=_MOE_GEMM_BACKEND,
-        alignment_m=_MOE_GEMM_ALIGNMENT_M,
-        num_mp=_MOE_GEMM_NUM_MP,
-    )
-
     a2_fp8 = empty_fp8_like_shape((num_routes, half_n), device=device)
     a2_scale = torch.empty((num_routes, half_n // FP8_BLOCK_SIZE), device=device, dtype=torch.float32)
-    use_i32_index = (num_routes * 2 * half_n) < (1 << 31)
-    _swiglu7_and_fp8_group128_quant_kernel[(triton.cdiv(num_routes, 8), half_n // FP8_BLOCK_SIZE)](
-        mm1_out,
-        a2_fp8,
-        a2_scale,
-        num_routes,
-        half_N=half_n,
-        GROUP_SIZE=FP8_BLOCK_SIZE,
-        SWIGLU_ALPHA=1.702,
-        SWIGLU_LIMIT=7.0,
-        ROWS_PER_CTA=8,
-        USE_I32_INDEX=use_i32_index,
-        num_warps=4,
-    )
+    if can_use_fused_moe_w13_swiglu(x_heads, packed_w13):
+        _mate_ragged_m_moe_gemm_swiglu_8bit(
+            (a1_perm, a1s_perm),
+            (packed_w13, packed_w13_scale),
+            counts_buf,
+            (a2_fp8, a2_scale),
+            gemm_mode="per_expert",
+            scale_granularity_mnk=(1, FP8_BLOCK_SIZE, FP8_BLOCK_SIZE),
+            swiglu_alpha=1.702,
+            swiglu_beta=1.0,
+            swiglu_limit=7.0,
+            num_mp=_MOE_GEMM_NUM_MP,
+        )
+    else:
+        mm1_out = torch.empty((num_routes, 2 * half_n), device=device, dtype=x_heads.dtype)
+        _mate_ragged_m_moe_gemm_8bit(
+            (a1_perm, a1s_perm),
+            (packed_w13, packed_w13_scale),
+            counts_buf,
+            mm1_out,
+            gemm_mode="per_expert",
+            major_a_mode="K",
+            major_b_mode="K",
+            scale_granularity_mnk=(1, FP8_BLOCK_SIZE, FP8_BLOCK_SIZE),
+            backend=_MOE_GEMM_BACKEND,
+            alignment_m=_MOE_GEMM_ALIGNMENT_M,
+            num_mp=_MOE_GEMM_NUM_MP,
+        )
+        use_i32_index = (num_routes * 2 * half_n) < (1 << 31)
+        _swiglu7_and_fp8_group128_quant_kernel[(triton.cdiv(num_routes, 8), half_n // FP8_BLOCK_SIZE)](
+            mm1_out,
+            a2_fp8,
+            a2_scale,
+            num_routes,
+            half_N=half_n,
+            GROUP_SIZE=FP8_BLOCK_SIZE,
+            SWIGLU_ALPHA=1.702,
+            SWIGLU_LIMIT=7.0,
+            ROWS_PER_CTA=8,
+            USE_I32_INDEX=use_i32_index,
+            num_warps=4,
+        )
 
     mm2_out = torch.empty((num_routes, hidden_size), device=device, dtype=x_heads.dtype)
     _mate_ragged_m_moe_gemm_8bit(
@@ -1602,12 +1653,7 @@ def torch_fp8_mh_moe_forward(
         up = (x_deq @ wu).to(x_heads.dtype)
         hidden = swiglu7_pair_fn(gate, up).contiguous()
         hq, hs = quantize_activation_per_token_group128_torch(hidden)
-        h_deq = (
-            hq.to(torch.float32)
-            .view(hidden.shape[0], -1, FP8_BLOCK_SIZE)
-            .mul(hs.unsqueeze(-1))
-            .reshape_as(hidden)
-        )
+        h_deq = hq.to(torch.float32).view(hidden.shape[0], -1, FP8_BLOCK_SIZE).mul(hs.unsqueeze(-1)).reshape_as(hidden)
         wd = dequantize_fp8_block128(w_down[flat_expert], w_down_scale[flat_expert], out_dtype=torch.float32)
         expert_output = (h_deq @ wd).mul(probs[begin:end, None].float()).to(output.dtype)
         output[:, head].index_add_(0, token_ids, expert_output)
