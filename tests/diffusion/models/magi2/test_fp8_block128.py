@@ -35,6 +35,8 @@ from vllm_omni.diffusion.models.magi2.layers.cuda.fused_moe_kernels import (
 )
 from vllm_omni.diffusion.models.magi2.layers.cuda.mh_moe import (
     Magi2MultiHeadMoE as CudaMagi2MultiHeadMoE,
+)
+from vllm_omni.diffusion.models.magi2.layers.cuda.mh_moe import (
     _align_bf16_routes,
 )
 from vllm_omni.diffusion.models.magi2.layers.native.mh_moe import (
@@ -524,6 +526,7 @@ def test_accelerator_fp8_grouped_linear_and_moe_kernels():
 
         # Verify fused mHC single-modality and multi-modality custom ops vs native FP32 reference.
         from functools import partial
+
         from vllm_omni.diffusion.models.magi2.layers.musa.mhc import MHCHandler as MusaMHCHandler
         from vllm_omni.diffusion.models.magi2.layers.native.mhc import MHCHandler as NativeMHCHandler
 
@@ -656,3 +659,181 @@ def test_musa_fused_moe_w13_swiglu_and_musagraph(monkeypatch):
     torch.musa.synchronize()
     eager_replay = fp8_mubin_moe_forward(static_x, rw, rids, packed_w13, packed_w13_s, w2_nt, w2_nt_s, mubin_bufs)
     torch.testing.assert_close(graph_out, eager_replay, rtol=1e-3, atol=1e-3)
+
+
+@pytest.mark.cpu
+def test_fused_fp8_moe_input_proj_single_quant_parity(monkeypatch):
+    import vllm_omni.diffusion.models.magi2.fp8_block128 as fp8_mod
+    from vllm_omni.diffusion.models.magi2.modeling_magi2 import Magi2MultiHeadMoELayer
+
+    torch.manual_seed(109)
+    fp8_cfg = Magi2Fp8Block128Config(
+        enabled=True,
+        quantize_moe=True,
+        checkpoint_has_fp8_grouped_linear=True,
+        runtime_fp8_grouped_linear=True,
+    )
+    cfg = _fp8_tiny_preview_config(fp8_cfg)
+    layer = Magi2MultiHeadMoELayer(cfg)
+    for mod in (layer.split_linear, layer.shared_expert_fc1, layer.modality_specific_shared_expert_fc1):
+        wq, ws = _quantize_weight_block128(torch.randn(mod.weight.shape, dtype=torch.bfloat16) * 0.25)
+        with torch.no_grad():
+            mod.weight.view(torch.uint8).copy_(wq.view(torch.uint8))
+            mod.weight_scale_inv.copy_(ws)
+
+    modalities = torch.tensor([0, 0, 1, 2, 1, 2, 0])
+    disp = ModalityDispatcher(modalities, 3)
+    hidden = torch.randn(7, cfg.hidden_size, dtype=torch.bfloat16)
+
+    quant_calls = 0
+    orig_quant = fp8_mod.per_token_group_quant_fp8_128
+
+    def _counting_quant(*args, **kwargs):
+        nonlocal quant_calls
+        quant_calls += 1
+        return orig_quant(*args, **kwargs)
+
+    monkeypatch.setattr(fp8_mod, "per_token_group_quant_fp8_128", _counting_quant)
+
+    monkeypatch.setenv("MAGI2_FUSED_MOE_INPUT_PROJ", "0")
+    quant_calls = 0
+    with torch.no_grad():
+        ref_r, ref_s, ref_m = layer.route_input_and_shared_fc1(hidden, disp)
+
+    monkeypatch.setenv("MAGI2_FUSED_MOE_INPUT_PROJ", "1")
+    quant_calls = 0
+    with torch.no_grad():
+        act_r, act_s, act_m = layer.route_input_and_shared_fc1(hidden, disp)
+
+    assert quant_calls == 1
+    torch.testing.assert_close(act_r, ref_r, rtol=0, atol=0)
+    torch.testing.assert_close(act_s, ref_s, rtol=0, atol=0)
+    torch.testing.assert_close(act_m, ref_m, rtol=0, atol=0)
+
+    # Fullgraph compile trace over route_input_and_shared_fc1.
+    compiled_proj = torch.compile(layer.route_input_and_shared_fc1, fullgraph=True, backend="eager")
+    with torch.no_grad():
+        comp_r, comp_s, comp_m = compiled_proj(hidden, disp)
+    torch.testing.assert_close(comp_r, ref_r, rtol=0, atol=0)
+    torch.testing.assert_close(comp_s, ref_s, rtol=0, atol=0)
+    torch.testing.assert_close(comp_m, ref_m, rtol=0, atol=0)
+
+
+def test_musa_fused_moe_input_proj_and_shared_expert_overlap(monkeypatch):
+    device = _accelerator_device()
+    if device is None or device.type != "musa":
+        pytest.skip("requires MUSA accelerator")
+
+    from vllm_omni.diffusion.models.magi2.modeling_magi2 import Magi2MultiHeadMoELayer
+
+    torch.manual_seed(2026)
+    fp8_cfg = Magi2Fp8Block128Config(
+        enabled=True,
+        quantize_moe=True,
+        checkpoint_has_fp8_grouped_linear=True,
+        runtime_fp8_grouped_linear=True,
+    )
+    cfg = _fp8_tiny_preview_config(fp8_cfg)
+    layer = Magi2MultiHeadMoELayer(cfg)
+    for mod in (
+        layer.split_linear,
+        layer.merge_linear,
+        layer.shared_expert_fc1,
+        layer.shared_expert_fc2,
+        layer.modality_specific_shared_expert_fc1,
+        layer.modality_specific_shared_expert_fc2,
+    ):
+        wq, ws = _quantize_weight_block128(torch.randn(mod.weight.shape, dtype=torch.bfloat16) * 0.2)
+        with torch.no_grad():
+            mod.weight.view(torch.uint8).copy_(wq.view(torch.uint8))
+            mod.weight_scale_inv.copy_(ws)
+    for param_w, param_s in (
+        (layer.moe_mlp.W_gate, layer.moe_mlp.W_gate_scale_inv),
+        (layer.moe_mlp.W_up, layer.moe_mlp.W_up_scale_inv),
+        (layer.moe_mlp.W_down, layer.moe_mlp.W_down_scale_inv),
+    ):
+        wq, ws = _quantize_weight_block128(torch.randn(param_w.shape, dtype=torch.bfloat16) * 0.2)
+        with torch.no_grad():
+            param_w.view(torch.uint8).copy_(wq.view(torch.uint8))
+            param_s.copy_(ws)
+    with torch.no_grad():
+        layer.moe_mlp.gate.normal_(0, 0.2)
+        layer.moe_mlp.router.expert_bias.zero_()
+        layer.moe_mlp.router.expert_bias_ema.zero_()
+
+    layer = layer.to(device)
+    layer.moe_mlp.prepare_bf16_weights()
+
+    modalities = torch.tensor([0] * 24 + [1] * 12 + [2] * 12, device=device)
+    disp = ModalityDispatcher(modalities, 3)
+    hidden = torch.randn(48, cfg.hidden_size, device=device, dtype=torch.bfloat16)
+
+    monkeypatch.setenv("MAGI2_FUSED_MOE_INPUT_PROJ", "0")
+    with torch.inference_mode():
+        ref_r, ref_s, ref_m = layer.route_input_and_shared_fc1(hidden, disp)
+        monkeypatch.setenv("MAGI2_FUSED_MOE_INPUT_PROJ", "1")
+        act_r, act_s, act_m = layer.route_input_and_shared_fc1(hidden, disp)
+
+    torch.testing.assert_close(act_r, ref_r, rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(act_s, ref_s, rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(act_m, ref_m, rtol=1e-2, atol=1e-2)
+
+    with torch.inference_mode():
+        monkeypatch.setenv("MAGI2_FUSED_SHARED_EXPERT_ACT_QUANT", "0")
+        unfused_tail = layer._shared_experts_from_fc1(act_s, act_m, disp)
+        monkeypatch.setenv("MAGI2_FUSED_SHARED_EXPERT_ACT_QUANT", "1")
+        assert layer._can_fuse_fp8_shared_tail(act_s, disp)
+        fused_tail = layer._shared_experts_from_fc1(act_s, act_m, disp)
+    assert _rel_l1(fused_tail, unfused_tail) < 0.015
+    cos_tail = torch.nn.functional.cosine_similarity(
+        fused_tail.float().flatten(), unfused_tail.float().flatten(), dim=0
+    ).item()
+    assert cos_tail > 0.9995
+
+    # Simulate active head-EP (world_size > 1) and verify dual-stream overlap + MUSAGraph capture/replay.
+    monkeypatch.setattr(layer.moe_mlp, "ep_group", Magi2ParallelGroup(None, 2, 0, replicated_sequence=False))
+    monkeypatch.setattr(
+        layer.moe_mlp,
+        "forward",
+        lambda x, _splits=None: layer.moe_mlp._local_forward(
+            x.view(-1, layer.moe_mlp.local_num_heads, layer.moe_mlp.d_head)
+        ).reshape_as(x),
+    )
+
+    with torch.inference_mode():
+        # Default auto-mode: serial in eager execution, overlapped during MUSAGraph capture.
+        monkeypatch.delenv("MAGI2_OVERLAP_SHARED_EXPERTS", raising=False)
+        assert not layer._can_overlap_shared_experts(act_r)
+
+        monkeypatch.setenv("MAGI2_OVERLAP_SHARED_EXPERTS", "0")
+        serial_r, serial_sh = layer.run_routed_and_shared(act_r, act_s, act_m, disp, None)
+        serial_out = layer.combine_with_shared(serial_r, serial_sh)
+
+        monkeypatch.setenv("MAGI2_OVERLAP_SHARED_EXPERTS", "1")
+        assert layer._can_overlap_shared_experts(act_r)
+        ov_r, ov_sh = layer.run_routed_and_shared(act_r, act_s, act_m, disp, None)
+        ov_out = layer.combine_with_shared(ov_r, ov_sh)
+        torch.testing.assert_close(ov_out, serial_out, rtol=0, atol=0)
+
+        # Fork-join dual-stream MUSAGraph capture and replay (auto-enabled without env override).
+        monkeypatch.delenv("MAGI2_OVERLAP_SHARED_EXPERTS", raising=False)
+        static_r = act_r.clone()
+        static_s = act_s.clone()
+        static_m = act_m.clone()
+        _ = layer.run_routed_and_shared(static_r, static_s, static_m, disp, None)
+        torch.musa.synchronize()
+        captured_overlap = False
+        g = torch.musa.MUSAGraph()
+        with torch.musa.graph(g):
+            captured_overlap = layer._can_overlap_shared_experts(static_r)
+            g_r, g_sh = layer.run_routed_and_shared(static_r, static_s, static_m, disp, None)
+            g_out = layer.combine_with_shared(g_r, g_sh)
+        assert captured_overlap
+        static_r.copy_(torch.randn_like(static_r))
+        static_s.copy_(torch.randn_like(static_s))
+        static_m.copy_(torch.randn_like(static_m))
+        g.replay()
+        torch.musa.synchronize()
+        eager_r, eager_sh = layer.run_routed_and_shared(static_r, static_s, static_m, disp, None)
+        eager_out = layer.combine_with_shared(eager_r, eager_sh)
+        torch.testing.assert_close(g_out, eager_out, rtol=1e-3, atol=1e-3)

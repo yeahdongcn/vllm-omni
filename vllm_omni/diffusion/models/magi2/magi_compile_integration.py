@@ -400,9 +400,7 @@ def _wrap_lazy_region(
 
 def _wrap_pre_adapter_region(pre_adapter: nn.Module, settings: Magi2CompilerSettings, *, dynamic: bool = True) -> None:
     orig = pre_adapter.forward
-    patch = _make_config_patch(
-        settings, enable_cpu_offload=False, with_splitting_ops=False, allow_cudagraph=False
-    )
+    patch = _make_config_patch(settings, enable_cpu_offload=False, with_splitting_ops=False, allow_cudagraph=False)
 
     def _fwd(self: _RegionModule, packed: torch.Tensor, v_idx: torch.Tensor, a_idx: torch.Tensor, t_idx: torch.Tensor):
         return self._forward_impl(packed, v_idx, a_idx, t_idx)
@@ -417,11 +415,11 @@ def _wrap_pre_adapter_region(pre_adapter: nn.Module, settings: Magi2CompilerSett
     )
 
 
-def _wrap_post_adapter_region(post_adapter: nn.Module, settings: Magi2CompilerSettings, *, dynamic: bool = True) -> None:
+def _wrap_post_adapter_region(
+    post_adapter: nn.Module, settings: Magi2CompilerSettings, *, dynamic: bool = True
+) -> None:
     orig = post_adapter.forward
-    patch = _make_config_patch(
-        settings, enable_cpu_offload=False, with_splitting_ops=False, allow_cudagraph=False
-    )
+    patch = _make_config_patch(settings, enable_cpu_offload=False, with_splitting_ops=False, allow_cudagraph=False)
 
     def _fwd(self: _RegionModule, hidden_states: torch.Tensor, v_idx: torch.Tensor, a_idx: torch.Tensor):
         return self._forward_impl(hidden_states, v_idx, a_idx)
@@ -466,10 +464,10 @@ def _unpack_moe_in(
     res_l: torch.Tensor,
     modality_dispatcher: ModalityDispatcher,
 ):
-    s_out, (m_pre, m_post, m_res), norm, routed = self._forward_impl(
+    s_out, (m_pre, m_post, m_res), routed, shared_fc1, mod_fc1 = self._forward_impl(
         streams, attention, gates, (pre_l, post_l, res_l), modality_dispatcher
     )
-    return s_out, m_pre, m_post, m_res, norm, routed
+    return s_out, m_pre, m_post, m_res, routed, shared_fc1, mod_fc1
 
 
 def _unpack_moe_out(
@@ -478,11 +476,11 @@ def _unpack_moe_out(
     pre_l: torch.Tensor,
     post_l: torch.Tensor,
     res_l: torch.Tensor,
-    normalized: torch.Tensor,
     routed: torch.Tensor,
+    shared_out: torch.Tensor,
     modality_dispatcher: ModalityDispatcher,
 ):
-    return self._forward_impl(streams, (pre_l, post_l, res_l), normalized, routed, modality_dispatcher)
+    return self._forward_impl(streams, (pre_l, post_l, res_l), routed, shared_out, modality_dispatcher)
 
 
 def _dyn_post_attn(
@@ -523,20 +521,20 @@ _LAYER_REGION_SPECS: dict[str, RegionSpec] = {
         _unpack_moe_in,
         _dyn_post_attn,
         lambda s, a, g, al, d: (s, a, g, al[0], al[1], al[2], d),
-        lambda out: (out[0], (out[1], out[2], out[3]), out[4], out[5]),
+        lambda out: (out[0], (out[1], out[2], out[3]), out[4], out[5], out[6]),
     ),
     "_moe_output": (
         _unpack_moe_out,
-        lambda s, ml, n, r, d: {
+        lambda s, ml, r, sh, d: {
             "streams": s,
             "pre_l": ml[0],
             "post_l": ml[1],
             "res_l": ml[2],
-            "normalized": n,
             "routed": r,
+            "shared_out": sh,
             **_dispatcher_tensor_map(d),
         },
-        lambda s, ml, n, r, d: (s, ml[0], ml[1], ml[2], n, r, d),
+        lambda s, ml, r, sh, d: (s, ml[0], ml[1], ml[2], r, sh, d),
         None,
     ),
 }
@@ -721,10 +719,11 @@ def _build_offloaded_layer_slice(
                     block_t=MHC_BLOCK_T,
                     device=hidden_states.device,
                 )
-            topo_suffix = (
-                f"s{hidden_states.shape[0]}_g{'_'.join(map(str, groups))}" if use_static_topology else None
-            )
-            with bind_block_exec_context(varlen_handler, cp_split_sizes), _scoped_magi_topology_key(topo_suffix):
+            topo_suffix = f"s{hidden_states.shape[0]}_g{'_'.join(map(str, groups))}" if use_static_topology else None
+            with (
+                bind_block_exec_context(varlen_handler, cp_split_sizes, modality_dispatcher),
+                _scoped_magi_topology_key(topo_suffix),
+            ):
                 return self._compiled_forward(
                     hidden_states,
                     rope,

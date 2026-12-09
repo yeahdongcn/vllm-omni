@@ -452,6 +452,371 @@ def fp8_block128_grouped_linear(
     return out_nd
 
 
+def _fp8_dense_gemm_nt_prequant(
+    x_q: torch.Tensor,
+    x_s: torch.Tensor,
+    weight_fp8: torch.Tensor,
+    weight_scale_inv: torch.Tensor,
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    m, k = x_q.shape
+    n = weight_fp8.shape[0]
+    if m == 0:
+        return torch.empty((0, n), dtype=out_dtype, device=x_q.device)
+    if current_omni_platform.is_musa() and x_q.device.type == "musa":
+        import deep_gemm
+
+        w_contig = weight_fp8 if weight_fp8.is_contiguous() else weight_fp8.contiguous()
+        ws_contig = weight_scale_inv if weight_scale_inv.is_contiguous() else weight_scale_inv.contiguous()
+        out = torch.empty((m, n), dtype=torch.bfloat16, device=x_q.device)
+        deep_gemm.fp8_gemm_nt((x_q, x_s), (w_contig, ws_contig), out, disable_ue8m0_cast=True)
+        return out if out.dtype == out_dtype else out.to(out_dtype)
+
+    x_deq = x_q.to(torch.float32).view(m, k // FP8_BLOCK_SIZE, FP8_BLOCK_SIZE).mul(x_s.unsqueeze(-1)).reshape(m, k)
+    w_deq = dequantize_fp8_block128(weight_fp8, weight_scale_inv, out_dtype=torch.float32)
+    return F.linear(x_deq, w_deq).to(out_dtype)
+
+
+def _fp8_grouped_gemm_prequant(
+    x_q: torch.Tensor,
+    x_s: torch.Tensor,
+    weight_fp8_3d: torch.Tensor,
+    weight_scale_inv_3d: torch.Tensor,
+    group_size_i32: torch.Tensor,
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    m, _ = x_q.shape
+    num_groups, n, _ = weight_fp8_3d.shape
+    if m == 0:
+        return torch.empty((0, n), dtype=out_dtype, device=x_q.device)
+    if (
+        current_omni_platform.is_musa()
+        and x_q.device.type == "musa"
+        and _mate_ragged_m_moe_gemm_8bit is not None
+        and _env_bool("MAGI2_FP8_MUBIN_GROUPED_LINEAR", True)
+    ):
+        w_contig = weight_fp8_3d if weight_fp8_3d.is_contiguous() else weight_fp8_3d.contiguous()
+        ws_contig = weight_scale_inv_3d if weight_scale_inv_3d.is_contiguous() else weight_scale_inv_3d.contiguous()
+        gs_contig = (
+            group_size_i32
+            if (group_size_i32.dtype == torch.int32 and group_size_i32.is_contiguous())
+            else group_size_i32.to(dtype=torch.int32).contiguous()
+        )
+        gemm_dtype = out_dtype if out_dtype in (torch.bfloat16, torch.float16) else torch.bfloat16
+        out = torch.empty((m, n), dtype=gemm_dtype, device=x_q.device)
+        _mate_ragged_m_moe_gemm_8bit(
+            (x_q, x_s),
+            (w_contig, ws_contig),
+            gs_contig,
+            out,
+            gemm_mode="per_expert",
+            major_a_mode="K",
+            major_b_mode="K",
+            scale_granularity_mnk=(1, FP8_BLOCK_SIZE, FP8_BLOCK_SIZE),
+            backend="mubin",
+        )
+        return out if out.dtype == out_dtype else out.to(out_dtype)
+
+    splits = [int(v) for v in group_size_i32.tolist()]
+    if len(splits) != num_groups:
+        raise ValueError(f"Expected {num_groups} group sizes, got {len(splits)}")
+    q_parts = torch.split(x_q.view(torch.uint8), splits, dim=0)
+    s_parts = torch.split(x_s, splits, dim=0)
+    outs = [
+        _fp8_dense_gemm_nt_prequant(
+            q_parts[idx].view(torch.float8_e4m3fn),
+            s_parts[idx],
+            weight_fp8_3d[idx],
+            weight_scale_inv_3d[idx],
+            out_dtype,
+        )
+        for idx in range(num_groups)
+    ]
+    return torch.cat(outs, dim=0)
+
+
+@triton.jit
+def _interleaved_swiglu7_and_fp8_group128_quant_kernel(
+    x_ptr,
+    out_q_ptr,
+    out_s_ptr,
+    num_rows,
+    half_N: tl.constexpr,
+    GROUP_SIZE: tl.constexpr,
+    SWIGLU_ALPHA: tl.constexpr,
+    SWIGLU_LIMIT: tl.constexpr,
+    ROWS_PER_CTA: tl.constexpr,
+    USE_I32_INDEX: tl.constexpr,
+):
+    pid_m = tl.program_id(0)
+    pid_g = tl.program_id(1)
+    rows = pid_m * ROWS_PER_CTA + tl.arange(0, ROWS_PER_CTA)
+    row_mask = rows < num_rows
+    cols = pid_g * GROUP_SIZE + tl.arange(0, GROUP_SIZE)
+
+    stride_in = 2 * half_N
+    row_idx = rows if USE_I32_INDEX else rows.to(tl.int64)
+    base = x_ptr + row_idx[:, None] * stride_in + 2 * cols[None, :]
+    gate = tl.load(base, mask=row_mask[:, None], other=0.0).to(tl.float32)
+    up = tl.load(base + 1, mask=row_mask[:, None], other=0.0).to(tl.float32)
+
+    gate = tl.where(gate > SWIGLU_LIMIT, SWIGLU_LIMIT, gate)
+    up = tl.where(up < -SWIGLU_LIMIT, -SWIGLU_LIMIT, up)
+    up = tl.where(up > SWIGLU_LIMIT, SWIGLU_LIMIT, up)
+    act = gate * tl.sigmoid(SWIGLU_ALPHA * gate) * (up + 1.0)
+
+    amax = tl.maximum(tl.max(tl.abs(act), axis=1), 1e-10)
+    scale = amax / 448.0
+    q = tl.minimum(tl.maximum(act / scale[:, None], -448.0), 448.0).to(out_q_ptr.dtype.element_ty)
+
+    tl.store(out_q_ptr + row_idx[:, None] * half_N + cols[None, :], q, mask=row_mask[:, None])
+    num_groups = half_N // GROUP_SIZE
+    tl.store(out_s_ptr + row_idx * num_groups + pid_g, scale, mask=row_mask)
+
+
+def interleaved_swiglu7_and_fp8_128(x_2d: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fuse interleaved ``SwiGLU7`` activation and dynamic group-128 FP8 quantization."""
+
+    if x_2d.ndim != 2 or x_2d.shape[1] % (2 * FP8_BLOCK_SIZE) != 0:
+        raise ValueError(f"Expected 2D input with width divisible by {2 * FP8_BLOCK_SIZE}, got {tuple(x_2d.shape)}")
+    m, width = x_2d.shape
+    half_n = width // 2
+    if m == 0:
+        return (
+            empty_fp8_like_shape((0, half_n), device=x_2d.device),
+            torch.empty((0, half_n // FP8_BLOCK_SIZE), dtype=torch.float32, device=x_2d.device),
+        )
+    if (
+        HAS_TRITON
+        and current_omni_platform.is_musa()
+        and x_2d.device.type == "musa"
+        and x_2d.dtype in (torch.bfloat16, torch.float16, torch.float32)
+    ):
+        x_contig = x_2d if x_2d.is_contiguous() else x_2d.contiguous()
+        out_q = torch.empty((m, half_n), dtype=torch.float8_e4m3fn, device=x_2d.device)
+        out_s = torch.empty((m, half_n // FP8_BLOCK_SIZE), dtype=torch.float32, device=x_2d.device)
+        use_i32_index = (m * width) < (1 << 31)
+        _interleaved_swiglu7_and_fp8_group128_quant_kernel[(triton.cdiv(m, 4), half_n // FP8_BLOCK_SIZE)](
+            x_contig,
+            out_q,
+            out_s,
+            m,
+            half_N=half_n,
+            GROUP_SIZE=FP8_BLOCK_SIZE,
+            SWIGLU_ALPHA=1.702,
+            SWIGLU_LIMIT=7.0,
+            ROWS_PER_CTA=4,
+            USE_I32_INDEX=use_i32_index,
+            num_warps=4,
+        )
+        return out_q, out_s
+
+    x_f32 = x_2d.to(torch.float32)
+    gate = x_f32[:, ::2].clamp(max=7.0)
+    up = x_f32[:, 1::2].clamp(min=-7.0, max=7.0)
+    act = (gate * torch.sigmoid(1.702 * gate) * (up + 1.0)).to(x_2d.dtype)
+    return quantize_activation_per_token_group128_torch(act, group_size=FP8_BLOCK_SIZE)
+
+
+def _fp8_block128_shared_experts_tail_fake(
+    shared_fc1_2d: torch.Tensor,
+    mod_fc1_2d: torch.Tensor,
+    shared_fc2_w: torch.Tensor,
+    shared_fc2_ws: torch.Tensor,
+    mod_fc2_w_3d: torch.Tensor,
+    mod_fc2_ws_3d: torch.Tensor,
+    group_size_i32: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    del mod_fc1_2d, shared_fc2_ws, mod_fc2_ws_3d, group_size_i32
+    out_dtype = (
+        shared_fc1_2d.dtype if shared_fc1_2d.dtype in (torch.bfloat16, torch.float16, torch.float32) else torch.bfloat16
+    )
+    m = shared_fc1_2d.shape[0]
+    return (
+        shared_fc1_2d.new_empty((m, shared_fc2_w.shape[0]), dtype=out_dtype),
+        shared_fc1_2d.new_empty((m, mod_fc2_w_3d.shape[1]), dtype=out_dtype),
+    )
+
+
+def _fp8_block128_shared_experts_tail_impl(
+    shared_fc1_2d: torch.Tensor,
+    mod_fc1_2d: torch.Tensor,
+    shared_fc2_w: torch.Tensor,
+    shared_fc2_ws: torch.Tensor,
+    mod_fc2_w_3d: torch.Tensor,
+    mod_fc2_ws_3d: torch.Tensor,
+    group_size_i32: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    m = shared_fc1_2d.shape[0]
+    out_dtype = (
+        shared_fc1_2d.dtype if shared_fc1_2d.dtype in (torch.bfloat16, torch.float16, torch.float32) else torch.bfloat16
+    )
+    if m == 0:
+        return (
+            torch.empty((0, shared_fc2_w.shape[0]), dtype=out_dtype, device=shared_fc1_2d.device),
+            torch.empty((0, mod_fc2_w_3d.shape[1]), dtype=out_dtype, device=shared_fc1_2d.device),
+        )
+    s_q, s_s = interleaved_swiglu7_and_fp8_128(shared_fc1_2d)
+    m_q, m_s = interleaved_swiglu7_and_fp8_128(mod_fc1_2d)
+    shared_down = _fp8_dense_gemm_nt_prequant(s_q, s_s, shared_fc2_w, shared_fc2_ws, out_dtype)
+    mod_down = _fp8_grouped_gemm_prequant(m_q, m_s, mod_fc2_w_3d, mod_fc2_ws_3d, group_size_i32, out_dtype)
+    return shared_down, mod_down
+
+
+if _magi_register_custom_op is not None:
+    _fp8_block128_shared_experts_tail_op = _magi_register_custom_op(
+        name="magi2::fp8_block128_shared_experts_tail",
+        mutates_args=(),
+        infer_output_meta_fn=_fp8_block128_shared_experts_tail_fake,
+        is_compute_sensitive=True,
+    )(_fp8_block128_shared_experts_tail_impl)
+else:
+    _fp8_block128_shared_experts_tail_op = torch.library.custom_op(
+        "magi2::fp8_block128_shared_experts_tail",
+        mutates_args=(),
+    )(_fp8_block128_shared_experts_tail_impl)
+    _fp8_block128_shared_experts_tail_op.register_fake(_fp8_block128_shared_experts_tail_fake)
+
+
+def fp8_block128_shared_experts_tail(
+    shared_fc1_out: torch.Tensor,
+    mod_fc1_out: torch.Tensor,
+    shared_fc2_w: torch.Tensor,
+    shared_fc2_ws: torch.Tensor,
+    mod_fc2_w_3d: torch.Tensor,
+    mod_fc2_ws_3d: torch.Tensor,
+    group_size_i32: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Run fused ``SwiGLU7 + FP8 quant`` + ``shared_fc2`` + ``modality_fc2`` down-projections."""
+
+    orig_shape = shared_fc1_out.shape
+    rows_per_token = math.prod(orig_shape[1:-1]) if shared_fc1_out.ndim > 2 else 1
+    s_2d = shared_fc1_out.reshape(-1, orig_shape[-1])
+    m_2d = mod_fc1_out.reshape(-1, mod_fc1_out.shape[-1])
+    eff_group_size = group_size_i32 if rows_per_token == 1 else (group_size_i32 * rows_per_token)
+    s_down, m_down = _fp8_block128_shared_experts_tail_op(
+        s_2d,
+        m_2d,
+        shared_fc2_w,
+        shared_fc2_ws,
+        mod_fc2_w_3d,
+        mod_fc2_ws_3d,
+        eff_group_size,
+    )
+    return (
+        s_down.reshape(*orig_shape[:-1], shared_fc2_w.shape[0]),
+        m_down.reshape(*orig_shape[:-1], mod_fc2_w_3d.shape[1]),
+    )
+
+
+def _fp8_block128_moe_input_proj_fake(
+    x_2d: torch.Tensor,
+    split_w: torch.Tensor,
+    split_ws: torch.Tensor,
+    shared_w: torch.Tensor,
+    shared_ws: torch.Tensor,
+    mod_w_3d: torch.Tensor,
+    mod_ws_3d: torch.Tensor,
+    group_size_i32: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    del split_ws, shared_ws, mod_ws_3d, group_size_i32
+    out_dtype = x_2d.dtype if x_2d.dtype in (torch.bfloat16, torch.float16, torch.float32) else torch.bfloat16
+    m = x_2d.shape[0]
+    return (
+        x_2d.new_empty((m, split_w.shape[0]), dtype=out_dtype),
+        x_2d.new_empty((m, shared_w.shape[0]), dtype=out_dtype),
+        x_2d.new_empty((m, mod_w_3d.shape[1]), dtype=out_dtype),
+    )
+
+
+def _fp8_block128_moe_input_proj_impl(
+    x_2d: torch.Tensor,
+    split_w: torch.Tensor,
+    split_ws: torch.Tensor,
+    shared_w: torch.Tensor,
+    shared_ws: torch.Tensor,
+    mod_w_3d: torch.Tensor,
+    mod_ws_3d: torch.Tensor,
+    group_size_i32: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    m, _ = x_2d.shape
+    out_dtype = x_2d.dtype if x_2d.dtype in (torch.bfloat16, torch.float16, torch.float32) else torch.bfloat16
+    n_split = split_w.shape[0]
+    n_shared = shared_w.shape[0]
+    n_mod = mod_w_3d.shape[1]
+    if m == 0:
+        return (
+            torch.empty((0, n_split), dtype=out_dtype, device=x_2d.device),
+            torch.empty((0, n_shared), dtype=out_dtype, device=x_2d.device),
+            torch.empty((0, n_mod), dtype=out_dtype, device=x_2d.device),
+        )
+
+    x_act = (
+        x_2d
+        if (
+            current_omni_platform.is_musa()
+            and x_2d.device.type == "musa"
+            and x_2d.dtype in (torch.bfloat16, torch.float16)
+        )
+        else (x_2d.to(torch.bfloat16) if (current_omni_platform.is_musa() and x_2d.device.type == "musa") else x_2d)
+    )
+    if not x_act.is_contiguous():
+        x_act = x_act.contiguous()
+    x_q, x_s = per_token_group_quant_fp8_128(x_act)
+    routed_out = _fp8_dense_gemm_nt_prequant(x_q, x_s, split_w, split_ws, out_dtype)
+    shared_fc1_out = _fp8_dense_gemm_nt_prequant(x_q, x_s, shared_w, shared_ws, out_dtype)
+    mod_fc1_out = _fp8_grouped_gemm_prequant(x_q, x_s, mod_w_3d, mod_ws_3d, group_size_i32, out_dtype)
+    return routed_out, shared_fc1_out, mod_fc1_out
+
+
+if _magi_register_custom_op is not None:
+    _fp8_block128_moe_input_proj_op = _magi_register_custom_op(
+        name="magi2::fp8_block128_moe_input_proj",
+        mutates_args=(),
+        infer_output_meta_fn=_fp8_block128_moe_input_proj_fake,
+        is_compute_sensitive=True,
+    )(_fp8_block128_moe_input_proj_impl)
+else:
+    _fp8_block128_moe_input_proj_op = torch.library.custom_op(
+        "magi2::fp8_block128_moe_input_proj",
+        mutates_args=(),
+    )(_fp8_block128_moe_input_proj_impl)
+    _fp8_block128_moe_input_proj_op.register_fake(_fp8_block128_moe_input_proj_fake)
+
+
+def fp8_block128_moe_input_proj(
+    tensor: torch.Tensor,
+    split_w: torch.Tensor,
+    split_ws: torch.Tensor,
+    shared_w: torch.Tensor,
+    shared_ws: torch.Tensor,
+    mod_w_3d: torch.Tensor,
+    mod_ws_3d: torch.Tensor,
+    group_size_i32: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Quantize ``tensor`` once and project ``split_linear``, ``shared_expert_fc1``, and ``modality_shared_fc1``."""
+
+    orig_shape = tensor.shape
+    rows_per_token = math.prod(orig_shape[1:-1]) if tensor.ndim > 2 else 1
+    x_2d = tensor.reshape(-1, orig_shape[-1])
+    eff_group_size = group_size_i32 if rows_per_token == 1 else (group_size_i32 * rows_per_token)
+    routed, shared_fc1, mod_fc1 = _fp8_block128_moe_input_proj_op(
+        x_2d,
+        split_w,
+        split_ws,
+        shared_w,
+        shared_ws,
+        mod_w_3d,
+        mod_ws_3d,
+        eff_group_size,
+    )
+    return (
+        routed.reshape(*orig_shape[:-1], split_w.shape[0]),
+        shared_fc1.reshape(*orig_shape[:-1], shared_w.shape[0]),
+        mod_fc1.reshape(*orig_shape[:-1], mod_w_3d.shape[1]),
+    )
+
+
 @triton.jit
 def _fused_moe_fp8_gate_up_kernel(
     a_ptr,

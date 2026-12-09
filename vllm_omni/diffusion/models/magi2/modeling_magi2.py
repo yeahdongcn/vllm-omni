@@ -37,7 +37,13 @@ from .common_layers import (
     swiglu7,
 )
 from .configuration_magi2 import Magi2PreviewConfig
-from .fp8_block128 import copy_fp8_bytes_, dequantize_fp8_block128
+from .fp8_block128 import (
+    FP8_BLOCK_SIZE,
+    copy_fp8_bytes_,
+    dequantize_fp8_block128,
+    fp8_block128_moe_input_proj,
+    fp8_block128_shared_experts_tail,
+)
 from .layers import (
     Magi2MultiHeadMoE,
     Magi2MultiHeadMoEConfig,
@@ -288,6 +294,42 @@ class Magi2MLP(nn.Module):
         return self.down_proj(hidden_states, dispatcher)
 
 
+_SHARED_EXPERT_STREAMS: dict[int, Any] = {}
+_SHARED_EXPERT_EVENTS: dict[int, tuple[Any, Any]] = {}
+
+
+def _env_flag_enabled(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() not in {"0", "false", "no", "off", ""}
+
+
+def _is_musa_stream_capturing() -> bool:
+    musa = getattr(torch, "musa", None)
+    if musa is not None and musa.is_available():
+        is_capturing = getattr(musa, "is_current_stream_capturing", None)
+        if callable(is_capturing):
+            return bool(is_capturing())
+    return False
+
+
+def _get_musa_shared_expert_stream_and_events(device: torch.device) -> tuple[Any, Any, Any] | None:
+    musa = getattr(torch, "musa", None)
+    if musa is None or not musa.is_available() or device.type != "musa":
+        return None
+    idx = musa.current_device() if device.index is None else int(device.index)
+    stream = _SHARED_EXPERT_STREAMS.get(idx)
+    events = _SHARED_EXPERT_EVENTS.get(idx)
+    if stream is None or events is None:
+        with musa.device(idx):
+            stream = musa.Stream()
+            events = (musa.Event(), musa.Event())
+        _SHARED_EXPERT_STREAMS[idx] = stream
+        _SHARED_EXPERT_EVENTS[idx] = events
+    return stream, events[0], events[1]
+
+
 class Magi2MultiHeadMoELayer(nn.Module):
     def __init__(self, config: Magi2PreviewConfig) -> None:
         super().__init__()
@@ -390,6 +432,108 @@ class Magi2MultiHeadMoELayer(nn.Module):
             raise ValueError("MAGI-2 token counts must be in SP group rank order")
         return [cp_split_sizes[index] for index in self._ep_split_indices]
 
+    def _can_fuse_fp8_input_proj(self, normalized: torch.Tensor, dispatcher: ModalityDispatcher) -> bool:
+        if not _env_flag_enabled("MAGI2_FUSED_MOE_INPUT_PROJ", True):
+            return False
+        if (
+            not self.split_linear.fp8_block128
+            or not self.shared_expert_fc1.fp8_block128
+            or not self.modality_specific_shared_expert_fc1.fp8_block128
+        ):
+            return False
+        if (
+            self.split_linear.weight_scale_inv is None
+            or self.shared_expert_fc1.weight_scale_inv is None
+            or self.modality_specific_shared_expert_fc1.weight_scale_inv is None
+        ):
+            return False
+        if (
+            self.split_linear.bias is not None
+            or self.shared_expert_fc1.bias is not None
+            or self.modality_specific_shared_expert_fc1.bias is not None
+        ):
+            return False
+        if (
+            self.split_linear.num_experts != 1
+            or self.shared_expert_fc1.num_experts != 1
+            or self.modality_specific_shared_expert_fc1.num_experts != dispatcher.num_modalities
+        ):
+            return False
+        group_size = getattr(dispatcher, "group_size", None)
+        return group_size is not None and group_size.device == normalized.device
+
+    def _can_fuse_fp8_shared_tail(self, shared_fc1_out: torch.Tensor, dispatcher: ModalityDispatcher) -> bool:
+        if not _env_flag_enabled("MAGI2_FUSED_SHARED_EXPERT_ACT_QUANT", True):
+            return False
+        if not (self.shared_expert_fc2.fp8_block128 and self.modality_specific_shared_expert_fc2.fp8_block128):
+            return False
+        if (
+            self.shared_expert_fc2.weight_scale_inv is None
+            or self.modality_specific_shared_expert_fc2.weight_scale_inv is None
+            or self.shared_expert_fc2.bias is not None
+            or self.modality_specific_shared_expert_fc2.bias is not None
+        ):
+            return False
+        if (
+            self.shared_expert_fc2.num_experts != 1
+            or self.modality_specific_shared_expert_fc2.num_experts != dispatcher.num_modalities
+            or shared_fc1_out.shape[-1] % (2 * FP8_BLOCK_SIZE) != 0
+        ):
+            return False
+        if (
+            self.shared_expert_fc2.tp_group.world_size > 1
+            or self.modality_specific_shared_expert_fc2.tp_group.world_size > 1
+        ):
+            return False
+        group_size = getattr(dispatcher, "group_size", None)
+        return group_size is not None and group_size.device == shared_fc1_out.device
+
+    def _can_overlap_shared_experts(self, tensor: torch.Tensor) -> bool:
+        if torch.compiler.is_compiling() or torch.is_grad_enabled():
+            return False
+        if not (current_omni_platform.is_musa() and tensor.device.type == "musa"):
+            return False
+        if not (self.moe_mlp.ep_group.world_size > 1 and not self.moe_mlp.ep_group.replicated_sequence):
+            return False
+        return _env_flag_enabled("MAGI2_OVERLAP_SHARED_EXPERTS", _is_musa_stream_capturing())
+
+    def _shared_experts_from_fc1(
+        self,
+        shared_fc1_out: torch.Tensor,
+        mod_fc1_out: torch.Tensor,
+        dispatcher: ModalityDispatcher,
+    ) -> torch.Tensor:
+        if self._can_fuse_fp8_shared_tail(shared_fc1_out, dispatcher):
+            mod_fc2 = self.modality_specific_shared_expert_fc2
+            assert self.shared_expert_fc2.weight_scale_inv is not None
+            assert mod_fc2.weight_scale_inv is not None
+            mod_w_u8 = mod_fc2.weight.view(torch.uint8).view(
+                mod_fc2.num_experts,
+                mod_fc2.local_out_features,
+                mod_fc2.local_in_features,
+            )
+            mod_ws = mod_fc2.weight_scale_inv.view(
+                mod_fc2.num_experts,
+                mod_fc2.local_out_features // FP8_BLOCK_SIZE,
+                mod_fc2.local_in_features // FP8_BLOCK_SIZE,
+            )
+            shared_down, mod_down = fp8_block128_shared_experts_tail(
+                shared_fc1_out,
+                mod_fc1_out,
+                self.shared_expert_fc2.weight,
+                self.shared_expert_fc2.weight_scale_inv,
+                mod_w_u8.view(torch.float8_e4m3fn),
+                mod_ws,
+                dispatcher.group_size,
+            )
+            return add_stored_gemm_outputs(shared_down, mod_down)
+        shared = swiglu7(shared_fc1_out)
+        modality = swiglu7(mod_fc1_out)
+        return add_stored_gemm_outputs(
+            self.shared_expert_fc2(shared),
+            self.modality_specific_shared_expert_fc2(modality, dispatcher),
+        )
+
     def _shared_experts(
         self,
         normalized: torch.Tensor,
@@ -397,11 +541,10 @@ class Magi2MultiHeadMoELayer(nn.Module):
     ) -> torch.Tensor:
         # SwiGLU7 acts on adjacent column pairs, so activating each projection
         # separately keeps both GEMM outputs and the down-projection inputs dense.
-        shared = swiglu7(self.shared_expert_fc1(normalized))
-        modality = swiglu7(self.modality_specific_shared_expert_fc1(normalized, dispatcher))
-        return add_stored_gemm_outputs(
-            self.shared_expert_fc2(shared),
-            self.modality_specific_shared_expert_fc2(modality, dispatcher),
+        return self._shared_experts_from_fc1(
+            self.shared_expert_fc1(normalized),
+            self.modality_specific_shared_expert_fc1(normalized, dispatcher),
+            dispatcher,
         )
 
     def route_input(
@@ -412,14 +555,89 @@ class Magi2MultiHeadMoELayer(nn.Module):
         normalized = self.pre_norm(hidden_states, dispatcher)
         return normalized, self.split_linear(normalized)
 
+    def route_input_and_shared_fc1(
+        self,
+        hidden_states: torch.Tensor,
+        dispatcher: ModalityDispatcher,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        normalized = self.pre_norm(hidden_states, dispatcher)
+        if self._can_fuse_fp8_input_proj(normalized, dispatcher):
+            mod_linear = self.modality_specific_shared_expert_fc1
+            assert self.split_linear.weight_scale_inv is not None
+            assert self.shared_expert_fc1.weight_scale_inv is not None
+            assert mod_linear.weight_scale_inv is not None
+            mod_w_u8 = mod_linear.weight.view(torch.uint8).view(
+                mod_linear.num_experts,
+                mod_linear.local_out_features,
+                mod_linear.local_in_features,
+            )
+            mod_ws = mod_linear.weight_scale_inv.view(
+                mod_linear.num_experts,
+                mod_linear.local_out_features // FP8_BLOCK_SIZE,
+                mod_linear.local_in_features // FP8_BLOCK_SIZE,
+            )
+            return fp8_block128_moe_input_proj(
+                normalized,
+                self.split_linear.weight,
+                self.split_linear.weight_scale_inv,
+                self.shared_expert_fc1.weight,
+                self.shared_expert_fc1.weight_scale_inv,
+                mod_w_u8.view(torch.float8_e4m3fn),
+                mod_ws,
+                dispatcher.group_size,
+            )
+        return (
+            self.split_linear(normalized),
+            self.shared_expert_fc1(normalized),
+            self.modality_specific_shared_expert_fc1(normalized, dispatcher),
+        )
+
+    def run_routed_and_shared(
+        self,
+        routed_in: torch.Tensor,
+        shared_fc1_out: torch.Tensor,
+        mod_fc1_out: torch.Tensor,
+        dispatcher: ModalityDispatcher,
+        ep_split_sizes: list[int] | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if self._can_overlap_shared_experts(routed_in):
+            sync_ctx = _get_musa_shared_expert_stream_and_events(routed_in.device)
+            if sync_ctx is not None:
+                shared_stream, fork_event, join_event = sync_ctx
+                main_stream = torch.musa.current_stream(routed_in.device)
+                fork_event.record(main_stream)
+                shared_stream.wait_event(fork_event)
+                with torch.musa.stream(shared_stream):
+                    shared_out = self._shared_experts_from_fc1(shared_fc1_out, mod_fc1_out, dispatcher)
+                shared_fc1_out.record_stream(shared_stream)
+                mod_fc1_out.record_stream(shared_stream)
+                join_event.record(shared_stream)
+                routed_out = self.moe_mlp(routed_in, ep_split_sizes)
+                main_stream.wait_event(join_event)
+                shared_out.record_stream(main_stream)
+                return routed_out, shared_out
+        routed_out = self.moe_mlp(routed_in, ep_split_sizes)
+        shared_out = self._shared_experts_from_fc1(shared_fc1_out, mod_fc1_out, dispatcher)
+        return routed_out, shared_out
+
+    def combine_with_shared(
+        self,
+        routed: torch.Tensor,
+        shared_out: torch.Tensor,
+    ) -> torch.Tensor:
+        return add_stored_gemm_outputs(
+            self.merge_linear(routed),
+            shared_out,
+        )
+
     def combine(
         self,
         normalized: torch.Tensor,
         routed: torch.Tensor,
         dispatcher: ModalityDispatcher,
     ) -> torch.Tensor:
-        return add_stored_gemm_outputs(
-            self.merge_linear(routed),
+        return self.combine_with_shared(
+            routed,
             self._shared_experts(normalized, dispatcher),
         )
 
@@ -740,22 +958,24 @@ class Magi2TransformerLayer(nn.Module):
         gates: torch.Tensor,
         attention_logits: MHCTensorTuple,
         modality_dispatcher: ModalityDispatcher,
-    ) -> tuple[torch.Tensor, MHCTensorTuple, torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, MHCTensorTuple, torch.Tensor, torch.Tensor, torch.Tensor]:
         streams, mlp_logits, mlp_input = self._mlp_input(
             streams, attention, gates, attention_logits, modality_dispatcher
         )
-        normalized, routed = self.mlp.route_input(mlp_input, modality_dispatcher)
-        return streams, mlp_logits, normalized, routed
+        assert isinstance(self.mlp, Magi2MultiHeadMoELayer)
+        routed, shared_fc1_out, mod_fc1_out = self.mlp.route_input_and_shared_fc1(mlp_input, modality_dispatcher)
+        return streams, mlp_logits, routed, shared_fc1_out, mod_fc1_out
 
     def _moe_output(
         self,
         streams: torch.Tensor,
         mlp_logits: MHCTensorTuple,
-        normalized: torch.Tensor,
         routed: torch.Tensor,
+        shared_out: torch.Tensor,
         modality_dispatcher: ModalityDispatcher,
     ) -> torch.Tensor:
-        mlp_output = self.mlp.combine(normalized, routed, modality_dispatcher)
+        assert isinstance(self.mlp, Magi2MultiHeadMoELayer)
+        mlp_output = self.mlp.combine_with_shared(routed, shared_out)
         streams = self._connect(streams, mlp_output, "mlp", mlp_logits, modality_dispatcher)
         return streams.reshape(streams.shape[0], -1)
 
@@ -771,11 +991,17 @@ class Magi2TransformerLayer(nn.Module):
         attention = self.attention.attend(q, k, v, varlen_handler, cp_split_sizes)
         if not isinstance(self.mlp, Magi2MultiHeadMoELayer):
             return self._dense_output(streams, attention, gates, attention_logits, modality_dispatcher)
-        streams, mlp_logits, normalized, routed = self._moe_input(
+        streams, mlp_logits, routed, shared_fc1_out, mod_fc1_out = self._moe_input(
             streams, attention, gates, attention_logits, modality_dispatcher
         )
-        routed = self.mlp.moe_mlp(routed, self.mlp.ep_sequence_split_sizes(cp_split_sizes))
-        return self._moe_output(streams, mlp_logits, normalized, routed, modality_dispatcher)
+        routed, shared_out = self.mlp.run_routed_and_shared(
+            routed,
+            shared_fc1_out,
+            mod_fc1_out,
+            modality_dispatcher,
+            self.mlp.ep_sequence_split_sizes(cp_split_sizes),
+        )
+        return self._moe_output(streams, mlp_logits, routed, shared_out, modality_dispatcher)
 
 
 class Magi2TransformerBlock(nn.Module):
@@ -1115,7 +1341,8 @@ class Magi2PreviewTransformer(nn.Module):
             deq = dequantize_fp8_block128(w_shard, s_shard, out_dtype=target_param.dtype)
             if tuple(target_param.shape) != tuple(deq.shape):
                 raise ValueError(
-                    f"MAGI-2 dequantized weight {mod_name!r} has shape {tuple(deq.shape)}, expected {tuple(target_param.shape)}"
+                    f"MAGI-2 dequantized weight {mod_name!r} has shape {tuple(deq.shape)}, "
+                    f"expected {tuple(target_param.shape)}"
                 )
             with torch.no_grad():
                 target_param.copy_(deq.to(device=target_param.device, dtype=target_param.dtype))
