@@ -11,6 +11,7 @@ from tests.diffusion.models.magi2.test_native_packing import _tiny_model
 from tests.helpers.mark import hardware_test
 from vllm_omni.diffusion.models.magi2.common_layers import ModalityDispatcher, swiglu7
 from vllm_omni.diffusion.models.magi2.modeling_magi2 import Magi2MultiHeadMoELayer
+from vllm_omni.diffusion.utils.torch_utils import add_stored_gemm_outputs
 
 pytestmark = [pytest.mark.diffusion, pytest.mark.core_model]
 
@@ -42,8 +43,9 @@ def _concatenated_shared_experts(
     modality = layer.modality_specific_shared_expert_fc1(normalized, dispatcher)
     activated = swiglu7(torch.cat((shared, modality), dim=-1))
     shared, modality = activated.split((shared.shape[-1] // 2, modality.shape[-1] // 2), dim=-1)
-    return layer.shared_expert_fc2(shared.contiguous()) + layer.modality_specific_shared_expert_fc2(
-        modality.contiguous(), dispatcher
+    return add_stored_gemm_outputs(
+        layer.shared_expert_fc2(shared.contiguous()),
+        layer.modality_specific_shared_expert_fc2(modality.contiguous(), dispatcher),
     )
 
 

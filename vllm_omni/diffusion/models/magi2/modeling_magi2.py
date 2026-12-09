@@ -30,12 +30,20 @@ from vllm_omni.platforms import current_omni_platform
 from .attention import Magi2PackedAttentionKernel, VarlenHandler
 from .common_layers import (
     ElementWiseFourierEmbed,
+    Magi2GroupedLinear,
     MHCTensorTuple,
     ModalityDispatcher,
     make_grouped_linear,
     swiglu7,
 )
 from .configuration_magi2 import Magi2PreviewConfig
+from .fp8_block128 import (
+    FP8_BLOCK_SIZE,
+    copy_fp8_bytes_,
+    dequantize_fp8_block128,
+    fp8_block128_moe_input_proj,
+    fp8_block128_shared_experts_tail,
+)
 from .layers import (
     Magi2MultiHeadMoE,
     Magi2MultiHeadMoEConfig,
@@ -74,6 +82,7 @@ class Magi2Attention(nn.Module):
         global_q_size = config.num_heads_q * self.head_dim
         global_kv_size = config.num_heads_kv * self.head_dim
 
+        fp8_linear = config.fp8_config.enabled and config.fp8_config.runtime_fp8_grouped_linear
         self.pre_norm = MultiModalityRMSNorm(
             config.hidden_size,
             num_modality=num_modality,
@@ -85,6 +94,7 @@ class Magi2Attention(nn.Module):
             bias=False,
             dtype=config.params_dtype,
             parallel_mode="column",
+            fp8_block128=False,
         )
         self.linear_qkv = make_grouped_linear(
             config.hidden_size,
@@ -94,6 +104,7 @@ class Magi2Attention(nn.Module):
             dtype=config.params_dtype,
             parallel_mode="column",
             qkv_splits=(global_q_size, global_kv_size, global_kv_size),
+            fp8_block128=fp8_linear,
         )
         self.linear_proj = make_grouped_linear(
             global_q_size,
@@ -102,6 +113,7 @@ class Magi2Attention(nn.Module):
             bias=False,
             dtype=config.params_dtype,
             parallel_mode="row",
+            fp8_block128=fp8_linear,
         )
         self.tp_group = self.linear_qkv.tp_group
         self.num_heads_q = config.num_heads_q // self.tp_group.world_size
@@ -164,8 +176,10 @@ class Magi2Attention(nn.Module):
         hidden_states: torch.Tensor,
         rope: torch.Tensor,
         modality_dispatcher: ModalityDispatcher,
+        *,
+        pre_normalized: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        normalized = self.pre_norm(hidden_states, modality_dispatcher)
+        normalized = hidden_states if pre_normalized else self.pre_norm(hidden_states, modality_dispatcher)
         gates = self.linear_g(normalized, modality_dispatcher)
         qkv = self.linear_qkv(normalized, modality_dispatcher)
         q, k, v = torch.split(qkv, (self.q_size, self.kv_size, self.kv_size), dim=-1)
@@ -251,6 +265,7 @@ class Magi2MLP(nn.Module):
         # 128-channel rounding unit while retaining the same formula family.
         if intermediate_size == 0:
             intermediate_size = max(1, int(config.hidden_size * config.intermediate_factor * 2 / 3))
+        fp8_linear = config.fp8_config.enabled and config.fp8_config.runtime_fp8_grouped_linear
         self.intermediate_size = intermediate_size
         self.pre_norm = MultiModalityRMSNorm(config.hidden_size, num_modality=num_modality)
         self.up_gate_proj = make_grouped_linear(
@@ -260,6 +275,7 @@ class Magi2MLP(nn.Module):
             bias=False,
             dtype=config.params_dtype,
             parallel_mode="column",
+            fp8_block128=fp8_linear,
         )
         self.down_proj = make_grouped_linear(
             intermediate_size,
@@ -268,6 +284,7 @@ class Magi2MLP(nn.Module):
             bias=False,
             dtype=config.params_dtype,
             parallel_mode="row",
+            fp8_block128=fp8_linear,
         )
 
     def forward(self, hidden_states: torch.Tensor, dispatcher: ModalityDispatcher) -> torch.Tensor:
@@ -277,10 +294,48 @@ class Magi2MLP(nn.Module):
         return self.down_proj(hidden_states, dispatcher)
 
 
+_SHARED_EXPERT_STREAMS: dict[int, Any] = {}
+_SHARED_EXPERT_EVENTS: dict[int, tuple[Any, Any]] = {}
+
+
+def _env_flag_enabled(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() not in {"0", "false", "no", "off", ""}
+
+
+def _is_musa_stream_capturing() -> bool:
+    musa = getattr(torch, "musa", None)
+    if musa is not None and musa.is_available():
+        is_capturing = getattr(musa, "is_current_stream_capturing", None)
+        if callable(is_capturing):
+            return bool(is_capturing())
+    return False
+
+
+def _get_musa_shared_expert_stream_and_events(device: torch.device) -> tuple[Any, Any, Any] | None:
+    musa = getattr(torch, "musa", None)
+    if musa is None or not musa.is_available() or device.type != "musa":
+        return None
+    idx = musa.current_device() if device.index is None else int(device.index)
+    stream = _SHARED_EXPERT_STREAMS.get(idx)
+    events = _SHARED_EXPERT_EVENTS.get(idx)
+    if stream is None or events is None:
+        with musa.device(idx):
+            stream = musa.Stream()
+            events = (musa.Event(), musa.Event())
+        _SHARED_EXPERT_STREAMS[idx] = stream
+        _SHARED_EXPERT_EVENTS[idx] = events
+    return stream, events[0], events[1]
+
+
 class Magi2MultiHeadMoELayer(nn.Module):
     def __init__(self, config: Magi2PreviewConfig) -> None:
         super().__init__()
         moe = config.moe
+        fp8_linear = config.fp8_config.enabled and config.fp8_config.runtime_fp8_grouped_linear
+        fp8_moe = config.fp8_config.enabled and config.fp8_config.quantize_moe
         self.config = config
         self.pre_norm = MultiModalityRMSNorm(config.hidden_size, num_modality=3)
         self.split_linear = make_grouped_linear(
@@ -289,6 +344,7 @@ class Magi2MultiHeadMoELayer(nn.Module):
             bias=False,
             dtype=config.params_dtype,
             parallel_mode="column",
+            fp8_block128=fp8_linear,
         )
         self.moe_mlp = Magi2MultiHeadMoE(
             Magi2MultiHeadMoEConfig(
@@ -301,6 +357,7 @@ class Magi2MultiHeadMoELayer(nn.Module):
                 score_func=moe.score_function,  # type: ignore[arg-type]
                 route_norm=moe.normalize_routing_weights,
                 route_scale=moe.routing_scale,
+                fp8_block128=fp8_moe,
             )
         )
         # Head-EP may shard the MoE heads across a subgroup of the SP ranks, so
@@ -325,6 +382,7 @@ class Magi2MultiHeadMoELayer(nn.Module):
             bias=False,
             dtype=config.params_dtype,
             parallel_mode="row",
+            fp8_block128=fp8_linear,
         )
         self.shared_expert_fc1 = make_grouped_linear(
             config.hidden_size,
@@ -332,6 +390,7 @@ class Magi2MultiHeadMoELayer(nn.Module):
             bias=False,
             dtype=config.params_dtype,
             parallel_mode="column",
+            fp8_block128=fp8_linear,
         )
         self.shared_expert_fc2 = make_grouped_linear(
             moe.shared_expert_intermediate_size,
@@ -339,6 +398,7 @@ class Magi2MultiHeadMoELayer(nn.Module):
             bias=False,
             dtype=config.params_dtype,
             parallel_mode="row",
+            fp8_block128=fp8_linear,
         )
         self.modality_specific_shared_expert_fc1 = make_grouped_linear(
             config.hidden_size,
@@ -347,6 +407,7 @@ class Magi2MultiHeadMoELayer(nn.Module):
             bias=False,
             dtype=config.params_dtype,
             parallel_mode="column",
+            fp8_block128=fp8_linear,
         )
         self.modality_specific_shared_expert_fc2 = make_grouped_linear(
             moe.modality_shared_expert_intermediate_size,
@@ -355,6 +416,7 @@ class Magi2MultiHeadMoELayer(nn.Module):
             bias=False,
             dtype=config.params_dtype,
             parallel_mode="row",
+            fp8_block128=fp8_linear,
         )
 
     def ep_sequence_split_sizes(self, cp_split_sizes: list[int] | torch.Tensor) -> list[int] | None:
@@ -370,6 +432,108 @@ class Magi2MultiHeadMoELayer(nn.Module):
             raise ValueError("MAGI-2 token counts must be in SP group rank order")
         return [cp_split_sizes[index] for index in self._ep_split_indices]
 
+    def _can_fuse_fp8_input_proj(self, normalized: torch.Tensor, dispatcher: ModalityDispatcher) -> bool:
+        if not _env_flag_enabled("MAGI2_FUSED_MOE_INPUT_PROJ", True):
+            return False
+        if (
+            not self.split_linear.fp8_block128
+            or not self.shared_expert_fc1.fp8_block128
+            or not self.modality_specific_shared_expert_fc1.fp8_block128
+        ):
+            return False
+        if (
+            self.split_linear.weight_scale_inv is None
+            or self.shared_expert_fc1.weight_scale_inv is None
+            or self.modality_specific_shared_expert_fc1.weight_scale_inv is None
+        ):
+            return False
+        if (
+            self.split_linear.bias is not None
+            or self.shared_expert_fc1.bias is not None
+            or self.modality_specific_shared_expert_fc1.bias is not None
+        ):
+            return False
+        if (
+            self.split_linear.num_experts != 1
+            or self.shared_expert_fc1.num_experts != 1
+            or self.modality_specific_shared_expert_fc1.num_experts != dispatcher.num_modalities
+        ):
+            return False
+        group_size = getattr(dispatcher, "group_size", None)
+        return group_size is not None and group_size.device == normalized.device
+
+    def _can_fuse_fp8_shared_tail(self, shared_fc1_out: torch.Tensor, dispatcher: ModalityDispatcher) -> bool:
+        if not _env_flag_enabled("MAGI2_FUSED_SHARED_EXPERT_ACT_QUANT", True):
+            return False
+        if not (self.shared_expert_fc2.fp8_block128 and self.modality_specific_shared_expert_fc2.fp8_block128):
+            return False
+        if (
+            self.shared_expert_fc2.weight_scale_inv is None
+            or self.modality_specific_shared_expert_fc2.weight_scale_inv is None
+            or self.shared_expert_fc2.bias is not None
+            or self.modality_specific_shared_expert_fc2.bias is not None
+        ):
+            return False
+        if (
+            self.shared_expert_fc2.num_experts != 1
+            or self.modality_specific_shared_expert_fc2.num_experts != dispatcher.num_modalities
+            or shared_fc1_out.shape[-1] % (2 * FP8_BLOCK_SIZE) != 0
+        ):
+            return False
+        if (
+            self.shared_expert_fc2.tp_group.world_size > 1
+            or self.modality_specific_shared_expert_fc2.tp_group.world_size > 1
+        ):
+            return False
+        group_size = getattr(dispatcher, "group_size", None)
+        return group_size is not None and group_size.device == shared_fc1_out.device
+
+    def _can_overlap_shared_experts(self, tensor: torch.Tensor) -> bool:
+        if torch.compiler.is_compiling() or torch.is_grad_enabled():
+            return False
+        if not (current_omni_platform.is_musa() and tensor.device.type == "musa"):
+            return False
+        if not (self.moe_mlp.ep_group.world_size > 1 and not self.moe_mlp.ep_group.replicated_sequence):
+            return False
+        return _env_flag_enabled("MAGI2_OVERLAP_SHARED_EXPERTS", _is_musa_stream_capturing())
+
+    def _shared_experts_from_fc1(
+        self,
+        shared_fc1_out: torch.Tensor,
+        mod_fc1_out: torch.Tensor,
+        dispatcher: ModalityDispatcher,
+    ) -> torch.Tensor:
+        if self._can_fuse_fp8_shared_tail(shared_fc1_out, dispatcher):
+            mod_fc2 = self.modality_specific_shared_expert_fc2
+            assert self.shared_expert_fc2.weight_scale_inv is not None
+            assert mod_fc2.weight_scale_inv is not None
+            mod_w_u8 = mod_fc2.weight.view(torch.uint8).view(
+                mod_fc2.num_experts,
+                mod_fc2.local_out_features,
+                mod_fc2.local_in_features,
+            )
+            mod_ws = mod_fc2.weight_scale_inv.view(
+                mod_fc2.num_experts,
+                mod_fc2.local_out_features // FP8_BLOCK_SIZE,
+                mod_fc2.local_in_features // FP8_BLOCK_SIZE,
+            )
+            shared_down, mod_down = fp8_block128_shared_experts_tail(
+                shared_fc1_out,
+                mod_fc1_out,
+                self.shared_expert_fc2.weight,
+                self.shared_expert_fc2.weight_scale_inv,
+                mod_w_u8.view(torch.float8_e4m3fn),
+                mod_ws,
+                dispatcher.group_size,
+            )
+            return add_stored_gemm_outputs(shared_down, mod_down)
+        shared = swiglu7(shared_fc1_out)
+        modality = swiglu7(mod_fc1_out)
+        return add_stored_gemm_outputs(
+            self.shared_expert_fc2(shared),
+            self.modality_specific_shared_expert_fc2(modality, dispatcher),
+        )
+
     def _shared_experts(
         self,
         normalized: torch.Tensor,
@@ -377,11 +541,10 @@ class Magi2MultiHeadMoELayer(nn.Module):
     ) -> torch.Tensor:
         # SwiGLU7 acts on adjacent column pairs, so activating each projection
         # separately keeps both GEMM outputs and the down-projection inputs dense.
-        shared = swiglu7(self.shared_expert_fc1(normalized))
-        modality = swiglu7(self.modality_specific_shared_expert_fc1(normalized, dispatcher))
-        return add_stored_gemm_outputs(
-            self.shared_expert_fc2(shared),
-            self.modality_specific_shared_expert_fc2(modality, dispatcher),
+        return self._shared_experts_from_fc1(
+            self.shared_expert_fc1(normalized),
+            self.modality_specific_shared_expert_fc1(normalized, dispatcher),
+            dispatcher,
         )
 
     def route_input(
@@ -392,14 +555,89 @@ class Magi2MultiHeadMoELayer(nn.Module):
         normalized = self.pre_norm(hidden_states, dispatcher)
         return normalized, self.split_linear(normalized)
 
+    def route_input_and_shared_fc1(
+        self,
+        hidden_states: torch.Tensor,
+        dispatcher: ModalityDispatcher,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        normalized = self.pre_norm(hidden_states, dispatcher)
+        if self._can_fuse_fp8_input_proj(normalized, dispatcher):
+            mod_linear = self.modality_specific_shared_expert_fc1
+            assert self.split_linear.weight_scale_inv is not None
+            assert self.shared_expert_fc1.weight_scale_inv is not None
+            assert mod_linear.weight_scale_inv is not None
+            mod_w_u8 = mod_linear.weight.view(torch.uint8).view(
+                mod_linear.num_experts,
+                mod_linear.local_out_features,
+                mod_linear.local_in_features,
+            )
+            mod_ws = mod_linear.weight_scale_inv.view(
+                mod_linear.num_experts,
+                mod_linear.local_out_features // FP8_BLOCK_SIZE,
+                mod_linear.local_in_features // FP8_BLOCK_SIZE,
+            )
+            return fp8_block128_moe_input_proj(
+                normalized,
+                self.split_linear.weight,
+                self.split_linear.weight_scale_inv,
+                self.shared_expert_fc1.weight,
+                self.shared_expert_fc1.weight_scale_inv,
+                mod_w_u8.view(torch.float8_e4m3fn),
+                mod_ws,
+                dispatcher.group_size,
+            )
+        return (
+            self.split_linear(normalized),
+            self.shared_expert_fc1(normalized),
+            self.modality_specific_shared_expert_fc1(normalized, dispatcher),
+        )
+
+    def run_routed_and_shared(
+        self,
+        routed_in: torch.Tensor,
+        shared_fc1_out: torch.Tensor,
+        mod_fc1_out: torch.Tensor,
+        dispatcher: ModalityDispatcher,
+        ep_split_sizes: list[int] | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if self._can_overlap_shared_experts(routed_in):
+            sync_ctx = _get_musa_shared_expert_stream_and_events(routed_in.device)
+            if sync_ctx is not None:
+                shared_stream, fork_event, join_event = sync_ctx
+                main_stream = torch.musa.current_stream(routed_in.device)
+                fork_event.record(main_stream)
+                shared_stream.wait_event(fork_event)
+                with torch.musa.stream(shared_stream):
+                    shared_out = self._shared_experts_from_fc1(shared_fc1_out, mod_fc1_out, dispatcher)
+                shared_fc1_out.record_stream(shared_stream)
+                mod_fc1_out.record_stream(shared_stream)
+                join_event.record(shared_stream)
+                routed_out = self.moe_mlp(routed_in, ep_split_sizes)
+                main_stream.wait_event(join_event)
+                shared_out.record_stream(main_stream)
+                return routed_out, shared_out
+        routed_out = self.moe_mlp(routed_in, ep_split_sizes)
+        shared_out = self._shared_experts_from_fc1(shared_fc1_out, mod_fc1_out, dispatcher)
+        return routed_out, shared_out
+
+    def combine_with_shared(
+        self,
+        routed: torch.Tensor,
+        shared_out: torch.Tensor,
+    ) -> torch.Tensor:
+        return add_stored_gemm_outputs(
+            self.merge_linear(routed),
+            shared_out,
+        )
+
     def combine(
         self,
         normalized: torch.Tensor,
         routed: torch.Tensor,
         dispatcher: ModalityDispatcher,
     ) -> torch.Tensor:
-        return add_stored_gemm_outputs(
-            self.merge_linear(routed),
+        return self.combine_with_shared(
+            routed,
             self._shared_experts(normalized, dispatcher),
         )
 
@@ -594,7 +832,23 @@ class Magi2TransformerLayer(nn.Module):
         output: torch.Tensor,
         branch: str,
         logits: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+        modality_dispatcher: ModalityDispatcher | None = None,
     ) -> torch.Tensor:
+        if modality_dispatcher is not None:
+            mega_post = self.mhc_handler.try_mega_mhc_post_mix(
+                output,
+                streams,
+                logits,
+                self.mhc_norm,
+                modality_dispatcher,
+            )
+            if mega_post is not None:
+                return mega_post
+        if logits[0].ndim == 0:
+            _, post_mix, comb_mix_t = logits
+            post = post_mix.to(streams.dtype)
+            residual = comb_mix_t.transpose(-1, -2).to(streams.dtype)
+            return self.mhc_handler.hyper_connect(streams, output, post, residual)
         _, post_logits, residual_logits = logits
         post, residual = self.mhc_handler.compute_post_residual(
             (
@@ -621,6 +875,28 @@ class Magi2TransformerLayer(nn.Module):
         modality_dispatcher: ModalityDispatcher,
     ) -> tuple[torch.Tensor, MHCTensorTuple, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         streams = hidden_states.reshape(hidden_states.shape[0], self.config.mhc.num_streams, self.config.hidden_size)
+        mega_pre = self.mhc_handler.try_mega_mhc_pre(
+            streams,
+            self.mhc_norm,
+            self.mhc_phi_fused_attn,
+            self.mhc_alpha_pre_attn,
+            self.mhc_bias_pre_attn,
+            self.mhc_alpha_post_attn,
+            self.mhc_bias_post_attn,
+            self.mhc_alpha_res_attn,
+            self.mhc_bias_res_attn,
+            modality_dispatcher,
+            branch_norm=self.attention.pre_norm,
+        )
+        if mega_pre is not None:
+            attention_state, attention_input, pre_normalized = mega_pre
+            q, k, v, gates = self.attention.project(
+                attention_input,
+                rope,
+                modality_dispatcher,
+                pre_normalized=pre_normalized,
+            )
+            return streams, attention_state, q, k, v, gates
         attention_logits = self._branch_logits(streams, "attn", modality_dispatcher)
         attention_input = self._branch_input(streams, "attn", attention_logits)
         q, k, v, gates = self.attention.project(attention_input, rope, modality_dispatcher)
@@ -635,7 +911,23 @@ class Magi2TransformerLayer(nn.Module):
         modality_dispatcher: ModalityDispatcher,
     ) -> tuple[torch.Tensor, MHCTensorTuple, torch.Tensor]:
         attention_output = self.attention.output(attention, gates, modality_dispatcher)
-        streams = self._connect(streams, attention_output, "attn", attention_logits)
+        mega_mid = self.mhc_handler.try_mega_mhc_fused_post_pre(
+            attention_output,
+            streams,
+            attention_logits,
+            self.mhc_norm,
+            self.mhc_phi_fused_mlp,
+            self.mhc_alpha_pre_mlp,
+            self.mhc_bias_pre_mlp,
+            self.mhc_alpha_post_mlp,
+            self.mhc_bias_post_mlp,
+            self.mhc_alpha_res_mlp,
+            self.mhc_bias_res_mlp,
+            modality_dispatcher,
+        )
+        if mega_mid is not None:
+            return mega_mid
+        streams = self._connect(streams, attention_output, "attn", attention_logits, modality_dispatcher)
         mlp_logits = self._branch_logits(streams, "mlp", modality_dispatcher)
         return streams, mlp_logits, self._branch_input(streams, "mlp", mlp_logits)
 
@@ -650,7 +942,13 @@ class Magi2TransformerLayer(nn.Module):
         streams, mlp_logits, mlp_input = self._mlp_input(
             streams, attention, gates, attention_logits, modality_dispatcher
         )
-        streams = self._connect(streams, self.mlp(mlp_input, modality_dispatcher), "mlp", mlp_logits)
+        streams = self._connect(
+            streams,
+            self.mlp(mlp_input, modality_dispatcher),
+            "mlp",
+            mlp_logits,
+            modality_dispatcher,
+        )
         return streams.reshape(streams.shape[0], -1)
 
     def _moe_input(
@@ -660,23 +958,25 @@ class Magi2TransformerLayer(nn.Module):
         gates: torch.Tensor,
         attention_logits: MHCTensorTuple,
         modality_dispatcher: ModalityDispatcher,
-    ) -> tuple[torch.Tensor, MHCTensorTuple, torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, MHCTensorTuple, torch.Tensor, torch.Tensor, torch.Tensor]:
         streams, mlp_logits, mlp_input = self._mlp_input(
             streams, attention, gates, attention_logits, modality_dispatcher
         )
-        normalized, routed = self.mlp.route_input(mlp_input, modality_dispatcher)
-        return streams, mlp_logits, normalized, routed
+        assert isinstance(self.mlp, Magi2MultiHeadMoELayer)
+        routed, shared_fc1_out, mod_fc1_out = self.mlp.route_input_and_shared_fc1(mlp_input, modality_dispatcher)
+        return streams, mlp_logits, routed, shared_fc1_out, mod_fc1_out
 
     def _moe_output(
         self,
         streams: torch.Tensor,
         mlp_logits: MHCTensorTuple,
-        normalized: torch.Tensor,
         routed: torch.Tensor,
+        shared_out: torch.Tensor,
         modality_dispatcher: ModalityDispatcher,
     ) -> torch.Tensor:
-        mlp_output = self.mlp.combine(normalized, routed, modality_dispatcher)
-        streams = self._connect(streams, mlp_output, "mlp", mlp_logits)
+        assert isinstance(self.mlp, Magi2MultiHeadMoELayer)
+        mlp_output = self.mlp.combine_with_shared(routed, shared_out)
+        streams = self._connect(streams, mlp_output, "mlp", mlp_logits, modality_dispatcher)
         return streams.reshape(streams.shape[0], -1)
 
     def forward(
@@ -691,11 +991,17 @@ class Magi2TransformerLayer(nn.Module):
         attention = self.attention.attend(q, k, v, varlen_handler, cp_split_sizes)
         if not isinstance(self.mlp, Magi2MultiHeadMoELayer):
             return self._dense_output(streams, attention, gates, attention_logits, modality_dispatcher)
-        streams, mlp_logits, normalized, routed = self._moe_input(
+        streams, mlp_logits, routed, shared_fc1_out, mod_fc1_out = self._moe_input(
             streams, attention, gates, attention_logits, modality_dispatcher
         )
-        routed = self.mlp.moe_mlp(routed, self.mlp.ep_sequence_split_sizes(cp_split_sizes))
-        return self._moe_output(streams, mlp_logits, normalized, routed, modality_dispatcher)
+        routed, shared_out = self.mlp.run_routed_and_shared(
+            routed,
+            shared_fc1_out,
+            mod_fc1_out,
+            modality_dispatcher,
+            self.mlp.ep_sequence_split_sizes(cp_split_sizes),
+        )
+        return self._moe_output(streams, mlp_logits, routed, shared_out, modality_dispatcher)
 
 
 class Magi2TransformerBlock(nn.Module):
@@ -780,6 +1086,9 @@ class Magi2PreviewTransformer(nn.Module):
         ".moe_mlp.W_gate",
         ".moe_mlp.W_up",
         ".moe_mlp.W_down",
+        ".moe_mlp.W_gate_scale_inv",
+        ".moe_mlp.W_up_scale_inv",
+        ".moe_mlp.W_down_scale_inv",
         ".moe_mlp.router.expert_bias",
         ".moe_mlp.router.expert_bias_ema",
     )
@@ -799,9 +1108,9 @@ class Magi2PreviewTransformer(nn.Module):
             for index, layer in enumerate(self.block.layers)
             if isinstance(layer.mlp, Magi2MultiHeadMoELayer)
         ]
-        self._sequence_layouts: OrderedDict[tuple[Any, ...], tuple[tuple[torch.Tensor, ...], _SequenceLayout]] = (
-            OrderedDict()
-        )
+        self._sequence_layouts: OrderedDict[
+            tuple[Any, ...], tuple[tuple[torch.Tensor, ...], tuple[Any, ...] | None, _SequenceLayout]
+        ] = OrderedDict()
 
     @property
     def layers(self) -> nn.ModuleList:
@@ -811,7 +1120,10 @@ class Magi2PreviewTransformer(nn.Module):
 
     def compile_regions(self, **compile_kwargs: Any) -> None:
         """Compile the dense compute between the eager attention and MoE kernels."""
+        from .magi_compile_integration import maybe_compile_magi2_transformer
 
+        if maybe_compile_magi2_transformer(self, **compile_kwargs):
+            return
         self.pre_adapter.forward = torch.compile(self.pre_adapter.forward, **compile_kwargs)
         self.post_adapter.forward = torch.compile(self.post_adapter.forward, **compile_kwargs)
         for layer in self.block.layers:
@@ -827,6 +1139,7 @@ class Magi2PreviewTransformer(nn.Module):
         time_token_sequence: torch.Tensor | None = None,
     ) -> torch.Tensor:
         dispatcher = Magi2SequenceDispatcher()
+        raw_coords, raw_modality = coords_mapping, modality_mapping
         x = dispatcher.dispatch(x)
         coords_mapping = dispatcher.dispatch(coords_mapping)
         modality_mapping = dispatcher.dispatch(modality_mapping)
@@ -836,7 +1149,9 @@ class Magi2PreviewTransformer(nn.Module):
         cp_split_sizes = dispatcher.split_sizes
 
         rope, modality_dispatcher, video_indices, audio_indices, text_indices = self._sequence_layout(
-            coords_mapping, modality_mapping
+            coords_mapping,
+            modality_mapping,
+            raw_inputs=(raw_coords, raw_modality, dispatcher.group.rank, tuple(cp_split_sizes)),
         )
 
         hidden_states = self.pre_adapter(x, video_indices, audio_indices, text_indices)
@@ -852,18 +1167,25 @@ class Magi2PreviewTransformer(nn.Module):
         output = self.post_adapter(hidden_states, video_indices, audio_indices)
         return dispatcher.undispatch(output)
 
-    def _sequence_layout(self, coords_mapping: torch.Tensor, modality_mapping: torch.Tensor) -> _SequenceLayout:
+    def _sequence_layout(
+        self,
+        coords_mapping: torch.Tensor,
+        modality_mapping: torch.Tensor,
+        *,
+        raw_inputs: tuple[torch.Tensor, torch.Tensor, int, tuple[int, ...]] | None = None,
+    ) -> _SequenceLayout:
         """Return the rope and modality metadata for this rank's tokens.
 
-        The packed coordinates and modalities are rebuilt for every denoising
-        step but stay fixed within a request, so forwards without autograd
-        reuse the metadata while this rank's coordinates, modalities and rope
-        bands are bitwise unchanged.
+        The packed coordinates and modalities stay fixed within a request, so
+        forwards without autograd reuse the metadata while this rank's
+        coordinates, modalities and rope bands are unchanged.
         """
+        import weakref
 
         if torch.is_grad_enabled():
             return self._build_sequence_layout(coords_mapping, modality_mapping)
-        inputs = (coords_mapping, modality_mapping, self.pre_adapter.rope.bands)
+        bands = self.pre_adapter.rope.bands
+        inputs = (coords_mapping, modality_mapping, bands)
         # Inference-mode tensors are only handed back to inference-mode forwards.
         key = (
             torch.is_inference_mode_enabled(),
@@ -873,12 +1195,63 @@ class Magi2PreviewTransformer(nn.Module):
             modality_mapping.dtype,
             tuple(modality_mapping.shape),
         )
+
+        def _make_identity_guard() -> tuple[Any, ...] | None:
+            if raw_inputs is None:
+                return None
+            raw_c, raw_m, sp_rank, split_tuple = raw_inputs
+            pack_tok_c = getattr(raw_c, "_magi2_static_pack_token", None)
+            pack_tok_m = getattr(raw_m, "_magi2_static_pack_token", None)
+            has_pack_tok = pack_tok_c is not None and pack_tok_c is pack_tok_m
+            if (raw_c.is_inference() or raw_m.is_inference()) and not has_pack_tok:
+                return None
+            ver_c = None if raw_c.is_inference() else raw_c._version
+            ver_m = None if raw_m.is_inference() else raw_m._version
+            ver_b = None if bands.is_inference() else bands._version
+            return (
+                weakref.ref(raw_c),
+                ver_c,
+                weakref.ref(raw_m),
+                ver_m,
+                weakref.ref(bands),
+                ver_b,
+                pack_tok_c,
+                sp_rank,
+                split_tuple,
+            )
+
+        def _matches_identity_guard(guard: tuple[Any, ...] | None) -> bool:
+            if guard is None or raw_inputs is None:
+                return False
+            raw_c, raw_m, sp_rank, split_tuple = raw_inputs
+            c_ref, ver_c, m_ref, ver_m, b_ref, ver_b, pack_tok, g_rank, g_splits = guard
+            if c_ref() is not raw_c or m_ref() is not raw_m or b_ref() is not bands:
+                return False
+            if g_rank != sp_rank or g_splits != split_tuple:
+                return False
+            if getattr(raw_c, "_magi2_static_pack_token", None) is not pack_tok:
+                return False
+            cur_vc = None if raw_c.is_inference() else raw_c._version
+            cur_vm = None if raw_m.is_inference() else raw_m._version
+            cur_vb = None if bands.is_inference() else bands._version
+            return cur_vc == ver_c and cur_vm == ver_m and cur_vb == ver_b
+
         cached = self._sequence_layouts.get(key)
-        if cached is not None and _same_bits(inputs, cached[0]):
-            self._sequence_layouts.move_to_end(key)
-            return cached[1]
+        if cached is not None:
+            cached_clones, cached_guard, cached_layout = cached
+            if _matches_identity_guard(cached_guard):
+                self._sequence_layouts.move_to_end(key)
+                return cached_layout
+            if _same_bits(inputs, cached_clones):
+                self._sequence_layouts[key] = (cached_clones, _make_identity_guard(), cached_layout)
+                self._sequence_layouts.move_to_end(key)
+                return cached_layout
         layout = self._build_sequence_layout(coords_mapping, modality_mapping)
-        self._sequence_layouts[key] = (tuple(tensor.detach().clone() for tensor in inputs), layout)
+        self._sequence_layouts[key] = (
+            tuple(tensor.detach().clone() for tensor in inputs),
+            _make_identity_guard(),
+            layout,
+        )
         self._sequence_layouts.move_to_end(key)
         while len(self._sequence_layouts) > _MAX_SEQUENCE_LAYOUTS:
             self._sequence_layouts.popitem(last=False)
@@ -902,11 +1275,16 @@ class Magi2PreviewTransformer(nn.Module):
             text_indices=torch.nonzero(modality_mapping == int(Modality.TEXT)).flatten(),
         )
 
-    def _moe_for_weight(self, name: str) -> Magi2MultiHeadMoE | None:
+    def _moe_for_weight(
+        self,
+        name: str,
+        modules_by_name: dict[str, nn.Module] | None = None,
+    ) -> Magi2MultiHeadMoE | None:
         if ".moe_mlp." not in name:
             return None
         module_name = name.split(".moe_mlp.", 1)[0] + ".moe_mlp"
-        module = dict(self.named_modules()).get(module_name)
+        lookup = modules_by_name if modules_by_name is not None else dict(self.named_modules())
+        module = lookup.get(module_name)
         return module if isinstance(module, Magi2MultiHeadMoE) else None
 
     def validate_loaded_weights(self, loaded_names: set[str]) -> None:
@@ -919,8 +1297,22 @@ class Magi2PreviewTransformer(nn.Module):
         if missing:
             raise ValueError(f"MAGI-2 Preview mmap loading is missing {len(missing)} weights: {sorted(missing)[:8]}")
 
+    def _grouped_linear_for_weight(
+        self,
+        name: str,
+        modules_by_name: dict[str, nn.Module] | None = None,
+    ) -> tuple[Magi2GroupedLinear, str] | None:
+        lookup = modules_by_name if modules_by_name is not None else dict(self.named_modules())
+        for suffix in (".weight_scale_inv", ".weight"):
+            if name.endswith(suffix):
+                module_name = name[: -len(suffix)]
+                module = lookup.get(module_name)
+                if isinstance(module, Magi2GroupedLinear):
+                    return module, suffix
+        return None
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        """Strictly load and TP/MoE-slice the released Preview checkpoint.
+        """Strictly load and TP/MoE-slice the released or FP8 block-128 Preview checkpoint.
 
         This is the ordinary loader used by resident and rank-local DLO
         deployments.  DLO+AllGather uses the pipeline's mmap mapping and the
@@ -928,14 +1320,55 @@ class Magi2PreviewTransformer(nn.Module):
         """
 
         targets = self.state_dict(keep_vars=True)
+        modules_by_name = dict(self.named_modules())
         loaded: set[str] = set()
+        dequant_linear_on_load = (
+            self.config.fp8_config.enabled
+            and self.config.fp8_config.checkpoint_has_fp8_grouped_linear
+            and not self.config.fp8_config.runtime_fp8_grouped_linear
+        )
+        pending_dequant_weights: dict[str, torch.Tensor] = {}
+        pending_dequant_scales: dict[str, torch.Tensor] = {}
+
+        def _try_finish_dequant_linear(mod_name: str, gl_mod: Magi2GroupedLinear) -> None:
+            if mod_name not in pending_dequant_weights or mod_name not in pending_dequant_scales:
+                return
+            w_fp8 = pending_dequant_weights.pop(mod_name)
+            w_scale = pending_dequant_scales.pop(mod_name)
+            w_shard = gl_mod.shard_checkpoint_weight(w_fp8)
+            s_shard = gl_mod.shard_checkpoint_weight_scale(w_scale)
+            target_param = targets[f"{mod_name}.weight"]
+            deq = dequantize_fp8_block128(w_shard, s_shard, out_dtype=target_param.dtype)
+            if tuple(target_param.shape) != tuple(deq.shape):
+                raise ValueError(
+                    f"MAGI-2 dequantized weight {mod_name!r} has shape {tuple(deq.shape)}, "
+                    f"expected {tuple(target_param.shape)}"
+                )
+            with torch.no_grad():
+                target_param.copy_(deq.to(device=target_param.device, dtype=target_param.dtype))
+            loaded.add(f"{mod_name}.weight")
+
         for raw_name, checkpoint_tensor in weights:
             name = raw_name.removeprefix("transformer.")
+            if dequant_linear_on_load:
+                gl_info = self._grouped_linear_for_weight(name, modules_by_name)
+                if gl_info is not None:
+                    gl_mod, suffix = gl_info
+                    mod_name = name[: -len(suffix)]
+                    if suffix == ".weight" and checkpoint_tensor.dtype == torch.float8_e4m3fn:
+                        pending_dequant_weights[mod_name] = checkpoint_tensor
+                        _try_finish_dequant_linear(mod_name, gl_mod)
+                        continue
+                    if suffix == ".weight_scale_inv":
+                        pending_dequant_scales[mod_name] = checkpoint_tensor
+                        _try_finish_dequant_linear(mod_name, gl_mod)
+                        continue
+
             if name not in targets:
                 raise ValueError(f"unexpected MAGI-2 preview checkpoint weight {raw_name!r}")
             target = targets[name]
             checkpoint_transform = getattr(target, "checkpoint_weight_transform", None)
-            moe = self._moe_for_weight(name)
+            moe = self._moe_for_weight(name, modules_by_name)
             if callable(checkpoint_transform):
                 checkpoint_tensor = checkpoint_transform(checkpoint_tensor)
             elif moe is not None and name.endswith(self._EP_SHARDED_SUFFIXES):
@@ -945,8 +1378,16 @@ class Magi2PreviewTransformer(nn.Module):
                     f"MAGI-2 weight {name!r} has shape {tuple(checkpoint_tensor.shape)}, expected {tuple(target.shape)}"
                 )
             with torch.no_grad():
-                target.copy_(checkpoint_tensor.to(device=target.device, dtype=target.dtype))
+                if target.dtype == torch.float8_e4m3fn and checkpoint_tensor.dtype == torch.float8_e4m3fn:
+                    src_u8 = checkpoint_tensor.view(torch.uint8).to(device=target.device)
+                    copy_fp8_bytes_(target, src_u8.view(torch.float8_e4m3fn))
+                else:
+                    target.copy_(checkpoint_tensor.to(device=target.device, dtype=target.dtype))
             loaded.add(name)
+
+        if pending_dequant_weights or pending_dequant_scales:
+            unpaired = sorted(set(pending_dequant_weights) ^ set(pending_dequant_scales))
+            raise ValueError(f"MAGI-2 FP8 GroupedLinear dequantization has unpaired tensors: {unpaired[:8]}")
 
         if (os.environ.get("MAGI2_ROUTER_BIAS_SOURCE") or "ema").strip().lower() != "main":
             for module_name, module in self.named_modules():

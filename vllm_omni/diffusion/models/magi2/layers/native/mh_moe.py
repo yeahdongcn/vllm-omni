@@ -15,7 +15,14 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from ...fp8_block128 import (
+    FP8_BLOCK_SIZE,
+    copy_fp8_bytes_,
+    empty_fp8_like_shape,
+    torch_fp8_mh_moe_forward,
+)
 from ...parallel import Magi2ParallelGroup, ep_dispatch, ep_undispatch, get_magi2_ep_group
+from ...router_fp16x2 import can_use_router_fp16x2, router_logits_fp16x2, split_gate_fp16
 
 RoutingScore = Literal["softmax", "sigmoid"]
 
@@ -155,15 +162,28 @@ class Magi2MultiHeadMoEConfig:
     score_func: RoutingScore = "sigmoid"
     route_norm: bool = True
     route_scale: float = 1.0
+    fp8_block128: bool = False
 
 
 class Magi2MultiHeadMoE(nn.Module):
     """Checkpoint-compatible head-routed experts with a pure-Torch fallback."""
 
     _compute_topk_probs_and_indices = staticmethod(compute_topk_probs_and_indices)
+    _router_gate_planes: tuple[torch.Tensor, torch.Tensor] | None = None
+    _router_gate_key: tuple | None = None
 
     _EP_SHARDED_PARAMETER_NAMES = frozenset(
-        {"gate", "W_gate", "W_up", "W_down", "router.expert_bias", "router.expert_bias_ema"}
+        {
+            "gate",
+            "W_gate",
+            "W_up",
+            "W_down",
+            "W_gate_scale_inv",
+            "W_up_scale_inv",
+            "W_down_scale_inv",
+            "router.expert_bias",
+            "router.expert_bias_ema",
+        }
     )
 
     def __init__(
@@ -193,16 +213,65 @@ class Magi2MultiHeadMoE(nn.Module):
         self.dispatch_group = self.ep_group
         self.dispatch_replicas = 1
 
+        self.fp8_block128 = bool(
+            config.fp8_block128
+            and self.d_head % FP8_BLOCK_SIZE == 0
+            and self.d_expert % FP8_BLOCK_SIZE == 0
+        )
         self.gate = nn.Parameter(torch.empty(self.local_flatten_num_experts, self.d_head, dtype=torch.float32))
-        self.W_gate = nn.Parameter(
-            torch.empty(self.local_flatten_num_experts, self.d_head, self.d_expert, dtype=config.params_dtype)
-        )
-        self.W_up = nn.Parameter(
-            torch.empty(self.local_flatten_num_experts, self.d_head, self.d_expert, dtype=config.params_dtype)
-        )
-        self.W_down = nn.Parameter(
-            torch.empty(self.local_flatten_num_experts, self.d_expert, self.d_head, dtype=config.params_dtype)
-        )
+        if self.fp8_block128:
+            self.W_gate = nn.Parameter(
+                empty_fp8_like_shape((self.local_flatten_num_experts, self.d_head, self.d_expert)),
+                requires_grad=False,
+            )
+            self.W_up = nn.Parameter(
+                empty_fp8_like_shape((self.local_flatten_num_experts, self.d_head, self.d_expert)),
+                requires_grad=False,
+            )
+            self.W_down = nn.Parameter(
+                empty_fp8_like_shape((self.local_flatten_num_experts, self.d_expert, self.d_head)),
+                requires_grad=False,
+            )
+            self.W_gate_scale_inv = nn.Parameter(
+                torch.empty(
+                    self.local_flatten_num_experts,
+                    self.d_head // FP8_BLOCK_SIZE,
+                    self.d_expert // FP8_BLOCK_SIZE,
+                    dtype=torch.float32,
+                ),
+                requires_grad=False,
+            )
+            self.W_up_scale_inv = nn.Parameter(
+                torch.empty(
+                    self.local_flatten_num_experts,
+                    self.d_head // FP8_BLOCK_SIZE,
+                    self.d_expert // FP8_BLOCK_SIZE,
+                    dtype=torch.float32,
+                ),
+                requires_grad=False,
+            )
+            self.W_down_scale_inv = nn.Parameter(
+                torch.empty(
+                    self.local_flatten_num_experts,
+                    self.d_expert // FP8_BLOCK_SIZE,
+                    self.d_head // FP8_BLOCK_SIZE,
+                    dtype=torch.float32,
+                ),
+                requires_grad=False,
+            )
+        else:
+            self.W_gate = nn.Parameter(
+                torch.empty(self.local_flatten_num_experts, self.d_head, self.d_expert, dtype=config.params_dtype)
+            )
+            self.W_up = nn.Parameter(
+                torch.empty(self.local_flatten_num_experts, self.d_head, self.d_expert, dtype=config.params_dtype)
+            )
+            self.W_down = nn.Parameter(
+                torch.empty(self.local_flatten_num_experts, self.d_expert, self.d_head, dtype=config.params_dtype)
+            )
+            self.register_parameter("W_gate_scale_inv", None)
+            self.register_parameter("W_up_scale_inv", None)
+            self.register_parameter("W_down_scale_inv", None)
         self.router = nn.Module()
         # Both tensors are released checkpoint entries.  Non-trainable
         # Parameters let the DLO mmap path bind them on a meta-constructed
@@ -222,8 +291,9 @@ class Magi2MultiHeadMoE(nn.Module):
             parts = name.split(".")
             for part in parts[:-1]:
                 target = getattr(target, part)
-            parameter = getattr(target, parts[-1])
-            parameter.mmap_weight_transform = self.ep_slice
+            parameter = getattr(target, parts[-1], None)
+            if parameter is not None:
+                parameter.mmap_weight_transform = self.ep_slice
 
     def prepare_bf16_weights(self) -> None:
         """No derived weight layout is required by the native or NPU backend."""
@@ -233,9 +303,16 @@ class Magi2MultiHeadMoE(nn.Module):
 
         if checkpoint_tensor.shape[0] == self.local_flatten_num_experts:
             return checkpoint_tensor
+        is_fp8 = checkpoint_tensor.dtype == torch.float8_e4m3fn
         start = self.local_head_start * self.num_experts
         end = min(start + self.local_flatten_num_experts, checkpoint_tensor.shape[0])
         if start >= checkpoint_tensor.shape[0]:
+            if is_fp8:
+                return empty_fp8_like_shape(
+                    (self.local_flatten_num_experts, *checkpoint_tensor.shape[1:]),
+                    device=checkpoint_tensor.device,
+                    zero=True,
+                )
             return torch.zeros(
                 (self.local_flatten_num_experts, *checkpoint_tensor.shape[1:]),
                 dtype=checkpoint_tensor.dtype,
@@ -243,10 +320,12 @@ class Magi2MultiHeadMoE(nn.Module):
             )
         local = checkpoint_tensor[start:end]
         if local.shape[0] < self.local_flatten_num_experts:
-            # Uneven EP/head partitions require materialized zero padding;
-            # divisible production layouts keep the mmap-backed slice above.
+            pad_rows = self.local_flatten_num_experts - local.shape[0]
+            if is_fp8:
+                pad_u8 = torch.zeros((pad_rows, *local.shape[1:]), dtype=torch.uint8, device=local.device)
+                return torch.cat((local.view(torch.uint8), pad_u8), dim=0).view(torch.float8_e4m3fn)
             padding = torch.zeros(
-                (self.local_flatten_num_experts - local.shape[0], *local.shape[1:]),
+                (pad_rows, *local.shape[1:]),
                 dtype=local.dtype,
                 device=local.device,
             )
@@ -267,11 +346,32 @@ class Magi2MultiHeadMoE(nn.Module):
         self.dispatch_group = group
         self.dispatch_replicas = group.world_size // size
 
-    def _route(self, x_heads: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def _router_gate(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return cached FP16 ``(hi, lo)`` planes of ``self.gate``, rebuilt only on weight change."""
+
+        gate = self.gate.view(self.local_num_heads, self.num_experts, self.d_head)
+        key = (
+            gate.data_ptr(),
+            None if gate.is_inference() else gate._version,
+            gate.device,
+            tuple(gate.shape),
+        )
+        if self._router_gate_planes is None or self._router_gate_key != key:
+            self._router_gate_planes = split_gate_fp16(gate)
+            self._router_gate_key = key
+        return self._router_gate_planes
+
+    def _compute_router_logits(self, x_heads: torch.Tensor) -> torch.Tensor:
+        if can_use_router_fp16x2(x_heads, self.num_experts):
+            g_hi, g_lo = self._router_gate()
+            return router_logits_fp16x2(x_heads, g_hi, g_lo)
         gate = self.gate.view(self.local_num_heads, self.num_experts, self.d_head).float()
         # The router bmm reads a contiguous head-major operand; cast and permute in one copy.
         x_route = x_heads.transpose(0, 1).to(torch.float32, memory_format=torch.contiguous_format)
-        logits = torch.einsum("hsd,hed->hse", x_route, gate)
+        return torch.einsum("hsd,hed->hse", x_route, gate)
+
+    def _route(self, x_heads: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        logits = self._compute_router_logits(x_heads)
         bias_source = (os.environ.get("MAGI2_ROUTER_BIAS_SOURCE") or "ema").strip().lower()
         bias_tensor = self.router.expert_bias if bias_source == "main" else self.router.expert_bias_ema
         bias = bias_tensor.view(self.local_num_heads, self.num_experts)
@@ -287,6 +387,23 @@ class Magi2MultiHeadMoE(nn.Module):
     def _local_forward(self, x_heads: torch.Tensor) -> torch.Tensor:
         probabilities, indices = self._route(x_heads)
         gather_ids, sorted_probs, offsets = global_sort_routes(probabilities, indices, self.num_experts)
+        if self.fp8_block128:
+            assert self.W_gate_scale_inv is not None
+            assert self.W_up_scale_inv is not None
+            assert self.W_down_scale_inv is not None
+            return torch_fp8_mh_moe_forward(
+                x_heads,
+                gather_ids,
+                sorted_probs,
+                offsets,
+                self.W_gate,
+                self.W_gate_scale_inv,
+                self.W_up,
+                self.W_up_scale_inv,
+                self.W_down,
+                self.W_down_scale_inv,
+                swiglu7_pair,
+            )
         return torch_mh_moe_forward(x_heads, gather_ids, sorted_probs, offsets, self.W_gate, self.W_up, self.W_down)
 
     def forward(self, x: torch.Tensor, sequence_split_sizes: list[int] | None = None) -> torch.Tensor:
