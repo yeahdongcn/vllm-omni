@@ -16,8 +16,8 @@ runtime.
 
 from __future__ import annotations
 
-from collections import OrderedDict
 import math
+from collections import OrderedDict
 from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import IntEnum
@@ -557,9 +557,9 @@ class Magi2DataProxy:
         self.config = config or Magi2PreviewDataProxyConfig()
         self.patch_size = self.config.patch_size
         self.t_patch_size = self.config.t_patch_size
-        self._static_pack_cache: OrderedDict[
-            tuple[Any, ...], tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]
-        ] = OrderedDict()
+        self._static_pack_cache: OrderedDict[tuple[Any, ...], tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]] = (
+            OrderedDict()
+        )
 
     def img2tokens(self, x_t: torch.Tensor) -> torch.Tensor:
         return _patchify_3d(x_t, self.t_patch_size, self.patch_size)
@@ -668,6 +668,7 @@ class Magi2DataProxy:
             coords_mapping = packed.coords_mapping
             modality_mapping = packed.modality_mapping
             cu_seqlens = packed.cu_seqlen.to(device=cu_seqlens_device, dtype=torch.int32)
+            object.__setattr__(cu_seqlens, "_magi2_cached_seqlens", tuple(packed._total_token_num_list))
             max_seqlen = packed.max_seqlen
         else:
             static_key = (
@@ -701,6 +702,7 @@ class Magi2DataProxy:
                 pack_token = object()
                 object.__setattr__(coords_mapping, "_magi2_static_pack_token", pack_token)
                 object.__setattr__(modality_mapping, "_magi2_static_pack_token", pack_token)
+                object.__setattr__(cu_seqlens, "_magi2_cached_seqlens", tuple(packed._total_token_num_list))
                 self._static_pack_cache[static_key] = (coords_mapping, modality_mapping, cu_seqlens, max_seqlen)
                 while len(self._static_pack_cache) > _MAX_STATIC_PACK_CACHE:
                     self._static_pack_cache.popitem(last=False)

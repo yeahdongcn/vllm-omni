@@ -159,6 +159,7 @@ class Magi2Attention(nn.Module):
             custom_attention=Magi2PackedAttentionKernel(
                 config.attention_softcap,
                 head_shard_output=self.ulysses_head_shards > 1,
+                fp8_enabled=bool(config.fp8_config.enabled),
             ),
         )
 
@@ -182,11 +183,50 @@ class Magi2Attention(nn.Module):
         normalized = hidden_states if pre_normalized else self.pre_norm(hidden_states, modality_dispatcher)
         gates = self.linear_g(normalized, modality_dispatcher)
         qkv = self.linear_qkv(normalized, modality_dispatcher)
+        gates = gates.view(-1, self.num_heads_q, 1)
+
+        inv_perm = getattr(modality_dispatcher, "inv_permute_mapping", None)
+        perm_mod = getattr(modality_dispatcher, "permuted_modality_mapping", None)
+        if (
+            current_omni_platform.is_musa()
+            and qkv.device.type == "musa"
+            and self.head_dim == 128
+            and self.num_heads_q % self.ulysses_head_shards == 0
+            and self.num_heads_kv % self.ulysses_head_shards == 0
+            and inv_perm is not None
+            and rope.shape[-1] == 128
+            and (self.num_modality == 1 or perm_mod is not None)
+        ):
+            from .layers.musa.fp8_attention_ops import (
+                fused_qkv_norm_rope_ulysses_pack,
+                is_musa_fused_qkv_pack_enabled,
+            )
+
+            if is_musa_fused_qkv_pack_enabled(head_dim=self.head_dim, device=qkv.device):
+                mod_map = perm_mod if perm_mod is not None else inv_perm
+                q, k, v = fused_qkv_norm_rope_ulysses_pack(
+                    qkv,
+                    self.q_norm.weight,
+                    self.k_norm.weight,
+                    inv_perm,
+                    mod_map,
+                    rope,
+                    world_size=self.ulysses_head_shards,
+                    num_heads_q=self.num_heads_q,
+                    num_heads_kv=self.num_heads_kv,
+                    num_modality=self.num_modality,
+                    eps=self.q_norm.eps,
+                )
+                if q.dtype != self.config.params_dtype:
+                    q = q.to(self.config.params_dtype)
+                    k = k.to(self.config.params_dtype)
+                    v = v.to(self.config.params_dtype)
+                return q, k, v, gates
+
         q, k, v = torch.split(qkv, (self.q_size, self.kv_size, self.kv_size), dim=-1)
         q = q.view(-1, self.num_heads_q, self.head_dim)
         k = k.view(-1, self.num_heads_kv, self.head_dim)
         v = v.view(-1, self.num_heads_kv, self.head_dim)
-        gates = gates.view(-1, self.num_heads_q, 1)
 
         q = self.q_norm(q, modality_dispatcher)
         k = self.k_norm(k, modality_dispatcher)
@@ -243,6 +283,70 @@ class Magi2Attention(nn.Module):
             # with constants.
             torch._check(attention.shape[1:-1].numel() == self.num_heads_q)
             torch._check(attention.shape[-1] == self.head_dim)
+
+        proj = self.linear_proj
+        perm_map = getattr(modality_dispatcher, "permute_mapping", None)
+        if (
+            current_omni_platform.is_musa()
+            and attention.device.type == "musa"
+            and self.head_dim == 128
+            and proj.fp8_block128
+            and proj.weight_scale_inv is not None
+            and proj.bias is None
+            and perm_map is not None
+        ):
+            from .fp8_block128 import FP8_BLOCK_SIZE
+            from .layers.musa.fp8_attention_ops import (
+                fp8_attn_output_proj_grouped_op,
+                fp8_attn_output_proj_single_op,
+                is_musa_fused_attn_output_proj_enabled,
+            )
+
+            group_size_i32 = getattr(modality_dispatcher, "group_size", None)
+            can_group = proj.num_experts == 1 or (
+                group_size_i32 is not None
+                and group_size_i32.device == attention.device
+                and modality_dispatcher.num_modalities == proj.num_experts
+            )
+            if can_group and is_musa_fused_attn_output_proj_enabled(
+                fp8_block128=True,
+                head_dim=self.head_dim,
+                device=attention.device,
+            ):
+                weight_u8 = proj.weight.view(torch.uint8).view(
+                    proj.num_experts, proj.local_out_features, proj.local_in_features
+                )
+                scale = proj.weight_scale_inv.view(
+                    proj.num_experts,
+                    proj.local_out_features // FP8_BLOCK_SIZE,
+                    proj.local_in_features // FP8_BLOCK_SIZE,
+                )
+                if proj.num_experts == 1:
+                    out = fp8_attn_output_proj_single_op(
+                        attention,
+                        gates,
+                        perm_map,
+                        weight_u8[0].view(torch.float8_e4m3fn),
+                        scale[0],
+                        self.ulysses_head_shards,
+                    )
+                else:
+                    assert group_size_i32 is not None
+                    out = fp8_attn_output_proj_grouped_op(
+                        attention,
+                        gates,
+                        perm_map,
+                        weight_u8.view(torch.float8_e4m3fn),
+                        scale,
+                        group_size_i32,
+                        self.ulysses_head_shards,
+                    )
+                if proj.parallel_mode == "row" and proj.tp_group.world_size > 1:
+                    import torch.distributed as dist
+
+                    dist.all_reduce(out, group=proj.tp_group.group)
+                return out if out.dtype == self.config.params_dtype else out.to(self.config.params_dtype)
+
         output = modality_dispatcher.permute(attention)
         if output.ndim == 4:
             # [T, world, H, D] Ulysses head shards, in head order.
