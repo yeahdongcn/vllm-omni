@@ -1003,3 +1003,251 @@ def test_musa_fused_dense_mlp_and_moe_prenorm_parity(monkeypatch):
     assert _rel_l1(act_r, ref_r) < 0.01
     assert _rel_l1(act_s, ref_s) < 0.01
     assert _rel_l1(act_m, ref_m) < 0.01
+
+
+def _ep2_fp8_moe_dispatch_worker(rank: int, port: int, splits: tuple[int, ...], out_path: str) -> None:
+    import os
+
+    import torch.distributed as dist
+
+    from vllm_omni.diffusion.models.magi2.layers.musa.mh_moe import Magi2MultiHeadMoE as MusaMagi2MultiHeadMoE
+
+    torch.musa.set_device(rank)
+    dist.init_process_group(
+        backend="mccl",
+        init_method=f"tcp://127.0.0.1:{port}",
+        world_size=2,
+        rank=rank,
+    )
+    try:
+        device = torch.device(f"musa:{rank}")
+        moe_cfg = Magi2MultiHeadMoEConfig(
+            hidden_size=4 * 256,
+            num_heads=4,
+            num_experts=16,
+            top_k=4,
+            expert_intermediate_size=256,
+            params_dtype=torch.bfloat16,
+            route_norm=True,
+            route_scale=4.9,
+            fp8_block128=True,
+        )
+        ep_group = Magi2ParallelGroup(dist.group.WORLD, 2, rank)
+        moe = MusaMagi2MultiHeadMoE(moe_cfg, ep_group=ep_group)
+        gen = torch.Generator().manual_seed(515 + rank)
+        total_e = moe.local_flatten_num_experts
+        wg_q, wg_s = _quantize_weight_block128(
+            torch.randn(total_e, 256, 256, generator=gen, dtype=torch.bfloat16) * 0.25
+        )
+        wu_q, wu_s = _quantize_weight_block128(
+            torch.randn(total_e, 256, 256, generator=gen, dtype=torch.bfloat16) * 0.25
+        )
+        wd_q, wd_s = _quantize_weight_block128(
+            torch.randn(total_e, 256, 256, generator=gen, dtype=torch.bfloat16) * 0.25
+        )
+        with torch.no_grad():
+            moe.gate.copy_(torch.randn(moe.gate.shape, generator=gen, dtype=torch.float32) * 0.2)
+            moe.router.expert_bias_ema.copy_(
+                torch.randn(moe.router.expert_bias_ema.shape, generator=gen, dtype=torch.float32) * 0.05
+            )
+            moe.W_gate.view(torch.uint8).copy_(wg_q.view(torch.uint8))
+            moe.W_up.view(torch.uint8).copy_(wu_q.view(torch.uint8))
+            moe.W_down.view(torch.uint8).copy_(wd_q.view(torch.uint8))
+            moe.W_gate_scale_inv.copy_(wg_s)
+            moe.W_up_scale_inv.copy_(wu_s)
+            moe.W_down_scale_inv.copy_(wd_s)
+        moe = moe.to(device)
+        moe.prepare_bf16_weights()
+
+        x_local = torch.randn(splits[rank], 4 * 256, generator=gen, dtype=torch.bfloat16).to(device)
+        split_list = list(splits)
+
+        with torch.inference_mode():
+            os.environ["MAGI2_FP8_MOE_EP_DISPATCH"] = "0"
+            os.environ["MAGI2_FUSED_MOE_TOPK_COUNT"] = "0"
+            ref_out = moe(x_local, split_list)
+
+            # Exact single-rank-equivalent FP8 reference: gather x_local across ranks, slice owned heads,
+            # run contiguous FP8 router + unfused expert count + fp8_mubin_moe_forward, and gather heads back.
+            from vllm_omni.diffusion.models.magi2.fp8_block128 import (
+                fp8_mubin_moe_forward,
+                quant_and_pack_fp8_ep_send,
+                route_topk_token_major_fused,
+            )
+            from vllm_omni.diffusion.models.magi2.router_fp16x2 import router_logits_from_fp8_fp16x2
+
+            total_t = sum(split_list)
+            x_global = torch.empty((total_t, 4 * 256), dtype=torch.bfloat16, device=device)
+            dist.all_gather(list(torch.split(x_global, split_list, dim=0)), x_local)
+            x_owned = x_global.view(total_t, 4, 256)[:, rank * 2 : (rank + 1) * 2, :].contiguous()
+            packed_ref, _ = quant_and_pack_fp8_ep_send(x_owned, shards=1, replicas=1)
+            q_ref = packed_ref[:, :, :256].contiguous().view(torch.float8_e4m3fn)
+            s_ref = packed_ref[:, :, 256:264].contiguous().view(torch.float32)
+            gh, gl = moe._router_gate()
+            logits_ref = router_logits_from_fp8_fp16x2(q_ref, s_ref, gh, gl)
+            rw_ref, rids_ref = route_topk_token_major_fused(
+                logits_ref,
+                moe.top_k,
+                expert_bias=moe.router.expert_bias_ema.view(2, 16),
+                route_norm=True,
+                route_scale=4.9,
+                hist_buf=None,
+            )
+            banks = moe._get_owned_fp8_banks()
+            assert banks is not None
+            local_ref = fp8_mubin_moe_forward(
+                q_ref,
+                rw_ref,
+                rids_ref,
+                *banks,
+                moe._get_fp8_mubin_buffers(device),
+                prequant_a1=(q_ref, s_ref),
+                counts_prepopulated=False,
+                out_dtype=torch.bfloat16,
+            )
+            head_chunks = [torch.empty_like(local_ref) for _ in range(2)]
+            dist.all_gather(head_chunks, local_ref.contiguous())
+            t_start = sum(split_list[:rank])
+            ref_q_out = torch.cat(head_chunks, dim=1)[t_start : t_start + split_list[rank]].reshape(
+                split_list[rank], 4 * 256
+            )
+
+            os.environ["MAGI2_FP8_MOE_EP_DISPATCH"] = "1"
+            os.environ["MAGI2_FUSED_MOE_TOPK_COUNT"] = "1"
+            assert moe._can_use_fp8_ep_dispatch(x_local)
+            act_out = moe(x_local, split_list)
+
+            # Verify MUSAGraph stream capture & replay of _forward_fp8_ep_dispatch over MCCL All-to-All.
+            static_x = x_local.clone()
+            _ = moe(static_x, split_list)
+            torch.musa.synchronize()
+            dist.barrier()
+            g = torch.musa.MUSAGraph()
+            with torch.musa.graph(g):
+                graph_out = moe(static_x, split_list)
+            static_x.copy_(torch.randn(splits[rank], 4 * 256, generator=gen, dtype=torch.bfloat16).to(device))
+            g.replay()
+            torch.musa.synchronize()
+            eager_after = moe(static_x, split_list)
+            torch.testing.assert_close(graph_out, eager_after, rtol=1e-3, atol=1e-3)
+
+        cos_exact = float(
+            torch.nn.functional.cosine_similarity(act_out.float().flatten(), ref_q_out.float().flatten(), dim=0)
+        )
+        rl1_exact = _rel_l1(act_out, ref_q_out)
+        cos = float(torch.nn.functional.cosine_similarity(act_out.float().flatten(), ref_out.float().flatten(), dim=0))
+        rl1 = _rel_l1(act_out, ref_out)
+        if rank == 0:
+            torch.save({"cos": cos, "rel_l1": rl1, "cos_exact": cos_exact, "rel_l1_exact": rl1_exact}, out_path)
+        assert cos_exact > 0.9999, f"rank {rank} exact-FP8 cosine {cos_exact} <= 0.9999"
+        assert rl1_exact < 0.005, f"rank {rank} exact-FP8 rel_l1 {rl1_exact} >= 0.005"
+        assert cos > 0.98, f"rank {rank} vs-BF16-router cosine {cos} <= 0.98"
+        assert rl1 < 0.08, f"rank {rank} vs-BF16-router rel_l1 {rl1} >= 0.08"
+    finally:
+        dist.destroy_process_group()
+
+
+def test_musa_fused_topk_count_and_fp8_router_parity(monkeypatch):
+    device = _accelerator_device()
+    if device is None or device.type != "musa":
+        pytest.skip("requires MUSA accelerator")
+
+    from vllm_omni.diffusion.models.magi2.fp8_block128 import (
+        ROUTING_PAD,
+        per_token_group_quant_fp8_128,
+        quant_and_pack_fp8_ep_send,
+        route_topk_token_major_fused,
+    )
+    from vllm_omni.diffusion.models.magi2.router_fp16x2 import (
+        router_logits_fp16x2,
+        router_logits_from_fp8_fp16x2,
+        split_gate_fp16,
+    )
+
+    torch.manual_seed(606)
+    x_heads = torch.randn(97, 3, 256, device=device, dtype=torch.bfloat16)
+    gate = torch.randn(3, 256, 256, device=device, dtype=torch.float32) * 0.15
+    bias = torch.randn(3, 256, device=device, dtype=torch.float32) * 0.03
+    g_hi, g_lo = split_gate_fp16(gate)
+
+    logits_bf16 = router_logits_fp16x2(x_heads, g_hi, g_lo)
+    q_2d, s_2d = per_token_group_quant_fp8_128(x_heads.reshape(97 * 3, 256))
+    logits_fp8 = router_logits_from_fp8_fp16x2(q_2d.view(97, 3, 256), s_2d.view(97, 3, 2), g_hi, g_lo)
+    cos_logits = float(torch.nn.functional.cosine_similarity(logits_bf16.flatten(), logits_fp8.flatten(), dim=0).item())
+    assert cos_logits > 0.999
+
+    # Zero-copy 16B-aligned strided recv_packed views ([T, H, 272] uint8) must match contiguous FP8 router inputs.
+    packed_recv, pre_perm = quant_and_pack_fp8_ep_send(x_heads, shards=1, replicas=1)
+    assert not pre_perm and packed_recv.shape == (97, 3, 272)
+    strided_q = packed_recv[:, :, :256].view(torch.float8_e4m3fn)
+    strided_s = packed_recv[:, :, 256:264].view(torch.float32)
+    assert not strided_q.is_contiguous() and not strided_s.is_contiguous()
+    logits_strided = router_logits_from_fp8_fp16x2(strided_q, strided_s, g_hi, g_lo)
+    torch.testing.assert_close(logits_strided, logits_fp8, rtol=1e-5, atol=1e-5)
+
+    # Pre-permuted send buffer for (shards=4, replicas=2) with uniform local_parts=(48, 48).
+    x_rep = torch.randn(96, 12, 256, device=device, dtype=torch.bfloat16)
+    send_rep, pre_perm_rep = quant_and_pack_fp8_ep_send(x_rep, shards=4, replicas=2, local_parts=(48, 48))
+    assert pre_perm_rep and send_rep.shape == (96, 12, 272)
+    send_plain, _ = quant_and_pack_fp8_ep_send(x_rep, shards=1, replicas=1)
+    expected_rep = send_plain.reshape(2, 48, 4, 3, 272).permute(0, 2, 1, 3, 4).contiguous().view(96, 12, 272)
+    assert torch.equal(send_rep, expected_rep)
+
+    hist_buf = torch.zeros((3 * 256 * ROUTING_PAD,), device=device, dtype=torch.int32)
+    w_ref, ids_ref = route_topk_token_major_fused(
+        logits_bf16, 6, expert_bias=bias, route_norm=True, route_scale=4.9, hist_buf=None
+    )
+    w_act, ids_act = route_topk_token_major_fused(
+        logits_bf16, 6, expert_bias=bias, route_norm=True, route_scale=4.9, hist_buf=hist_buf
+    )
+    assert torch.equal(ids_act, ids_ref)
+    torch.testing.assert_close(w_act, w_ref, rtol=1e-6, atol=1e-6)
+    ref_counts = torch.bincount(ids_ref.reshape(-1), minlength=3 * 256).to(torch.int32)
+    assert torch.equal(hist_buf[::ROUTING_PAD], ref_counts)
+
+
+@pytest.mark.parametrize("splits", [(64, 64), (73, 55)])
+def test_real_musa_ep2_fp8_moe_dispatch_matches_bf16(tmp_path, splits: tuple[int, ...]):
+    if not hasattr(torch, "musa") or not torch.musa.is_available() or torch.musa.device_count() < 2:
+        pytest.skip("requires >= 2 MUSA devices")
+
+    import os
+    import socket
+    import subprocess
+    import sys
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+
+    out_file = str(tmp_path / "ep2_moe_res.pt")
+    env = dict(os.environ)
+    env.pop("VLLM_TARGET_DEVICE", None)
+    split_arg = ",".join(str(x) for x in splits)
+    proc = subprocess.run(
+        [sys.executable, __file__, str(port), split_arg, out_file],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=240,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"EP2 subprocess failed (rc={proc.returncode}):\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )
+    res = torch.load(out_file, weights_only=False)
+    assert res["cos_exact"] > 0.9999
+    assert res["rel_l1_exact"] < 0.005
+    assert res["cos"] > 0.98
+    assert res["rel_l1"] < 0.08
+
+
+if __name__ == "__main__":
+    import sys
+
+    import torch.multiprocessing as mp
+
+    _port = int(sys.argv[1])
+    _splits = tuple(int(x) for x in sys.argv[2].split(","))
+    _out_file = sys.argv[3]
+    mp.spawn(_ep2_fp8_moe_dispatch_worker, args=(_port, _splits, _out_file), nprocs=2, join=True)

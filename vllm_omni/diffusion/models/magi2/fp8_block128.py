@@ -259,6 +259,170 @@ def per_token_group_quant_fp8_128(
     return quantize_activation_per_token_group128_torch(x_2d, group_size=FP8_BLOCK_SIZE, eps=eps)
 
 
+@triton.jit
+def _quant_and_pack_fp8_ep_send_kernel(
+    x_ptr,
+    out_q_ptr,
+    out_s_ptr,
+    num_tokens,
+    part_tokens,
+    stride_xt,
+    stride_xh,
+    stride_oq_row,
+    stride_os_row,
+    eps,
+    BLOCK_T: tl.constexpr,
+    TOTAL_HEADS: tl.constexpr,
+    SHARDS: tl.constexpr,
+    LOCAL_HEADS: tl.constexpr,
+    PRE_PERM: tl.constexpr,
+    NUM_GROUPS: tl.constexpr,
+    GROUPS_PAD: tl.constexpr,
+    SCALE_WORDS_ALIGNED: tl.constexpr,
+    PAD_WORDS_POW2: tl.constexpr,
+):
+    pid_t = tl.program_id(0)
+    pid_h = tl.program_id(1)
+    tok = pid_t * BLOCK_T + tl.arange(0, BLOCK_T)
+    t_mask = tok < num_tokens
+    g_ids = tl.arange(0, GROUPS_PAD)
+    g_mask = g_ids < NUM_GROUPS
+    g_cols = tl.arange(0, 128)
+    col_2d = g_ids[:, None] * 128 + g_cols[None, :]
+    m_3d = t_mask[:, None, None] & g_mask[None, :, None]
+
+    x_ptrs = x_ptr + tok[:, None, None].to(tl.int64) * stride_xt + pid_h.to(tl.int64) * stride_xh + col_2d[None, :, :]
+    x_3d = tl.load(x_ptrs, mask=m_3d, other=0.0).to(tl.float32)
+    amax = tl.maximum(tl.max(tl.abs(x_3d), axis=2), eps)
+    scale = amax / 448.0
+    q = tl.minimum(tl.maximum(x_3d / scale[:, :, None], -448.0), 448.0).to(out_q_ptr.dtype.element_ty)
+
+    if PRE_PERM:
+        rep = tok // part_tokens
+        pt = tok - rep * part_tokens
+        shard = pid_h // LOCAL_HEADS
+        lh = pid_h - shard * LOCAL_HEADS
+        dst_row = ((((rep * SHARDS + shard) * part_tokens + pt) * LOCAL_HEADS) + lh).to(tl.int64)
+    else:
+        dst_row = (tok * TOTAL_HEADS + pid_h).to(tl.int64)
+
+    oq_ptrs = out_q_ptr + dst_row[:, None, None] * stride_oq_row + col_2d[None, :, :]
+    tl.store(oq_ptrs, q, mask=m_3d)
+    os_ptrs = out_s_ptr + dst_row[:, None] * stride_os_row + g_ids[None, :]
+    tl.store(os_ptrs, scale, mask=t_mask[:, None] & g_mask[None, :])
+    if SCALE_WORDS_ALIGNED > NUM_GROUPS:
+        pad_ids = NUM_GROUPS + tl.arange(0, PAD_WORDS_POW2)
+        pad_mask = t_mask[:, None] & (pad_ids[None, :] < SCALE_WORDS_ALIGNED)
+        tl.store(out_s_ptr + dst_row[:, None] * stride_os_row + pad_ids[None, :], 0.0, mask=pad_mask)
+
+
+def fp8_ep_packed_dim(d_head: int) -> tuple[int, int]:
+    """Return ``(packed_row_bytes, raw_scale_bytes)`` with 16-byte row alignment for MCCL & LDG.128."""
+
+    scale_bytes = (d_head // FP8_BLOCK_SIZE) * 4
+    scale_bytes_aligned = ((scale_bytes + 15) // 16) * 16
+    return d_head + scale_bytes_aligned, scale_bytes
+
+
+def quant_and_pack_fp8_ep_send(
+    x_heads: torch.Tensor,
+    *,
+    pad_heads: int = 0,
+    replicas: int = 1,
+    shards: int = 1,
+    local_parts: tuple[int, ...] | None = None,
+    eps: float = 1e-10,
+) -> tuple[torch.Tensor, bool]:
+    """Quantize ``[T_local, H, D]`` into 16B-aligned ``[T_local, H_pad, packed_dim]`` uint8 for Head-EP All-to-All.
+
+    Rounding the per-head scale tail up to 16 bytes (``272 B`` vs ``512 B`` BF16 for ``D=256``, ``-46.9%`` traffic)
+    guarantees every MCCL ``all_to_all_single`` split and every receiver FP8 row pointer is 16-byte aligned.
+    When ``shards > 1`` and the token partition is uniform across replicas, writes directly in
+    destination-rank-first order so ``all_to_all_single`` sends with zero intermediate permute copy.
+    Returns ``(send_buf_u8, pre_permuted)``.
+    """
+
+    if x_heads.ndim != 3 or x_heads.shape[2] % FP8_BLOCK_SIZE != 0:
+        raise ValueError(f"Expected 3D [T, H, D] with D % {FP8_BLOCK_SIZE} == 0, got {tuple(x_heads.shape)}")
+    num_tokens, num_heads, d_head = x_heads.shape
+    total_heads = num_heads + int(pad_heads)
+    scale_groups = d_head // FP8_BLOCK_SIZE
+    packed_dim, scale_bytes = fp8_ep_packed_dim(d_head)
+    scale_words_aligned = (packed_dim - d_head) // 4
+    if num_tokens == 0:
+        return torch.empty((0, total_heads, packed_dim), dtype=torch.uint8, device=x_heads.device), False
+
+    can_pre_permute = (
+        shards > 1
+        and total_heads % shards == 0
+        and (
+            replicas == 1
+            or (
+                local_parts is not None
+                and len(local_parts) == replicas
+                and len(set(local_parts)) == 1
+                and sum(local_parts) == num_tokens
+            )
+        )
+    )
+    if (
+        HAS_TRITON
+        and current_omni_platform.is_musa()
+        and x_heads.device.type == "musa"
+        and x_heads.stride(-1) == 1
+        and d_head <= 2048
+    ):
+        m_rows = num_tokens * total_heads
+        send_2d = (
+            torch.zeros((m_rows, packed_dim), dtype=torch.uint8, device=x_heads.device)
+            if pad_heads > 0
+            else torch.empty((m_rows, packed_dim), dtype=torch.uint8, device=x_heads.device)
+        )
+        local_heads = total_heads // shards if can_pre_permute else total_heads
+        part_tokens = num_tokens if (not can_pre_permute or replicas == 1) else int(local_parts[0])  # type: ignore[index]
+        out_q = send_2d[:, :d_head].view(torch.float8_e4m3fn)
+        out_s = send_2d[:, d_head:].view(torch.float32)
+        groups_pad = max(1, triton.next_power_of_2(scale_groups))
+        pad_words_pow2 = max(1, triton.next_power_of_2(max(1, scale_words_aligned - scale_groups)))
+        block_t = 8 if d_head <= 256 else (4 if d_head <= 512 else 1)
+        num_warps = 8 if (block_t * groups_pad * 128) >= 1024 else 4
+        _quant_and_pack_fp8_ep_send_kernel[(triton.cdiv(num_tokens, block_t), num_heads)](
+            x_heads,
+            out_q,
+            out_s,
+            num_tokens,
+            part_tokens,
+            x_heads.stride(0),
+            x_heads.stride(1),
+            out_q.stride(0),
+            out_s.stride(0),
+            float(eps),
+            BLOCK_T=block_t,
+            TOTAL_HEADS=total_heads,
+            SHARDS=shards if can_pre_permute else 1,
+            LOCAL_HEADS=local_heads,
+            PRE_PERM=can_pre_permute,
+            NUM_GROUPS=scale_groups,
+            GROUPS_PAD=groups_pad,
+            SCALE_WORDS_ALIGNED=scale_words_aligned,
+            PAD_WORDS_POW2=pad_words_pow2,
+            num_warps=num_warps,
+        )
+        return send_2d.view(num_tokens, total_heads, packed_dim), can_pre_permute
+
+    x_padded = (
+        torch.cat((x_heads, x_heads.new_zeros((num_tokens, pad_heads, d_head))), dim=1) if pad_heads > 0 else x_heads
+    )
+    q_2d, s_2d = per_token_group_quant_fp8_128(x_padded.reshape(num_tokens * total_heads, d_head), eps=eps)
+    q_u8 = q_2d.view(torch.uint8).view(num_tokens, total_heads, d_head)
+    s_u8 = s_2d.view(torch.uint8).view(num_tokens, total_heads, scale_bytes)
+    pad_bytes = packed_dim - d_head - scale_bytes
+    if pad_bytes > 0:
+        z_u8 = torch.zeros((num_tokens, total_heads, pad_bytes), dtype=torch.uint8, device=x_heads.device)
+        return torch.cat((q_u8, s_u8, z_u8), dim=-1), False
+    return torch.cat((q_u8, s_u8), dim=-1), False
+
+
 def _fp8_block128_linear_op_fake(
     x_2d: torch.Tensor,
     weight_fp8: torch.Tensor,
@@ -1743,6 +1907,7 @@ def _routing_topk_token_major_kernel(
     bias_ptr,
     weights_ptr,
     route_ids_ptr,
+    counts_ptr,
     num_tokens,
     num_heads: tl.constexpr,
     stride_h,
@@ -1758,6 +1923,8 @@ def _routing_topk_token_major_kernel(
     route_norm: tl.constexpr,
     norm_eps: tl.constexpr,
     precise_exp: tl.constexpr,
+    fuse_counts: tl.constexpr,
+    counts_stride: tl.constexpr,
 ):
     pid = tl.program_id(0)
     head = pid // tiles_per_head
@@ -1797,11 +1964,7 @@ def _routing_topk_token_major_kernel(
         hit = m == v[:, None]
         idxf = tl.min(tl.where(hit, eofff[None, :], 1e30), axis=1)
         bidx = idxf.to(tl.int32)
-        sel_logit = tl.load(row_base + bidx.to(tl.int64), mask=tmask, other=0.0)
-        if precise_exp:
-            p = 1.0 / (1.0 + _tl_libdevice.exp(-sel_logit))
-        else:
-            p = 1.0 / (1.0 + tl.exp(-sel_logit))
+        p = tl.sum(tl.where(eoff[None, :] == bidx[:, None], scores, 0.0), axis=1)
         is_r = route_offsets == k
         probs = tl.where(is_r[None, :], p[:, None], probs)
         inds = tl.where(is_r[None, :], (bidx + hbase)[:, None], inds)
@@ -1817,6 +1980,13 @@ def _routing_topk_token_major_kernel(
     store_offsets = tm_row[:, None] * top_k + route_offsets[None, :]
     tl.store(weights_ptr + store_offsets, probs, mask=store_mask)
     tl.store(route_ids_ptr + store_offsets, inds, mask=store_mask)
+    if fuse_counts:
+        tl.atomic_add(
+            counts_ptr + inds.to(tl.int64) * counts_stride,
+            tl.where(store_mask, 1, 0),
+            mask=store_mask,
+            sem="relaxed",
+        )
 
 
 def can_route_topk_token_major_fused(
@@ -1843,14 +2013,17 @@ def route_topk_token_major_fused(
     route_norm: bool = True,
     norm_eps: float = 1e-12,
     route_scale: float = 1.0,
+    hist_buf: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Fused sigmoid top-k routing producing token-major ``(weights, flat_expert_ids)``."""
+    """Fused sigmoid top-k routing producing token-major ``(weights, flat_expert_ids)`` (+ optional count)."""
 
     heads, num_tokens, num_experts = router_logits.shape
     experts_pad = max(16, triton.next_power_of_2(num_experts))
     top_k_pad = max(2, triton.next_power_of_2(top_k))
+    # 1 warp per [1, <=256] expert row (block_t == num_warps == 8) keeps every max/min/sum inside 32-lane warp shuffles
+    # with zero cross-warp shared-memory synchronization and zero global re-reads while maximizing MP wave occupancy.
     if experts_pad <= 256:
-        block_t, num_warps = 16, 8
+        block_t, num_warps = 8, 8
     elif experts_pad == 512:
         block_t, num_warps = 4, 8
     else:
@@ -1869,11 +2042,13 @@ def route_topk_token_major_fused(
         )
     weights = torch.empty((num_tokens * heads, top_k), device=router_logits.device, dtype=torch.float32)
     route_ids = torch.empty((num_tokens * heads, top_k), device=router_logits.device, dtype=torch.int32)
+    fuse_counts = hist_buf is not None
     _routing_topk_token_major_kernel[(heads * tiles_per_head,)](
         router_logits,
         dense_bias if dense_bias is not None else router_logits,
         weights,
         route_ids,
+        hist_buf if fuse_counts else route_ids,
         num_tokens,
         num_heads=heads,
         stride_h=router_logits.stride(0),
@@ -1889,6 +2064,8 @@ def route_topk_token_major_fused(
         route_norm=route_norm,
         norm_eps=norm_eps,
         precise_exp=_HAS_PRECISE_EXP,
+        fuse_counts=fuse_counts,
+        counts_stride=ROUTING_PAD,
         num_warps=num_warps,
         num_stages=1,
     )
@@ -1960,6 +2137,8 @@ def _moe_gather_a1_coalesced_kernel(
     a1_perm_ptr,
     a1s_perm_ptr,
     num_routes,
+    stride_am,
+    stride_asm,
     K: tl.constexpr,
     K_BLOCKS: tl.constexpr,
     BLOCK_D: tl.constexpr,
@@ -1973,11 +2152,11 @@ def _moe_gather_a1_coalesced_kernel(
     src_rows = tl.load(sorted_src_row_ptr + rows, mask=row_mask, other=0).to(tl.int64)
 
     offs_d = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
-    vals = tl.load(a1_ptr + src_rows[:, None] * K + offs_d[None, :], mask=row_mask[:, None], other=0.0)
+    vals = tl.load(a1_ptr + src_rows[:, None] * stride_am + offs_d[None, :], mask=row_mask[:, None], other=0.0)
     tl.store(a1_perm_ptr + rows[:, None].to(tl.int64) * K + offs_d[None, :], vals, mask=row_mask[:, None])
 
     offs_kb = pid_d * SCALE_BLOCKS_PER_TILE + tl.arange(0, SCALE_BLOCKS_PER_TILE)
-    svals = tl.load(a1s_ptr + src_rows[:, None] * K_BLOCKS + offs_kb[None, :], mask=row_mask[:, None], other=0.0)
+    svals = tl.load(a1s_ptr + src_rows[:, None] * stride_asm + offs_kb[None, :], mask=row_mask[:, None], other=0.0)
     tl.store(a1s_perm_ptr + rows[:, None].to(tl.int64) * K_BLOCKS + offs_kb[None, :], svals, mask=row_mask[:, None])
 
 
@@ -2078,7 +2257,7 @@ def can_use_fp8_mubin_moe(
         return False
     if not (current_omni_platform.is_musa() and x_heads.device.type == "musa"):
         return False
-    if x_heads.dtype not in (torch.bfloat16, torch.float16):
+    if x_heads.dtype not in (torch.bfloat16, torch.float16, torch.float8_e4m3fn):
         return False
     hidden_size = x_heads.shape[-1]
     half_n = packed_w13.shape[1] // 2
@@ -2115,6 +2294,10 @@ def fp8_mubin_moe_forward(
     w2_nt: torch.Tensor,
     w2_nt_scale: torch.Tensor,
     mubin_buffers: tuple[torch.Tensor, ...] | None = None,
+    *,
+    prequant_a1: tuple[torch.Tensor, torch.Tensor] | None = None,
+    counts_prepopulated: bool = False,
+    out_dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
     """Run MAGI-2 Multi-Head MoE via MUSA MATE ``mubin`` W8A8 block-128 grouped GEMMs."""
 
@@ -2122,8 +2305,13 @@ def fp8_mubin_moe_forward(
         raise RuntimeError("mate.gemm.ragged_m_moe_gemm_8bit is required for fp8_mubin_moe_forward")
 
     num_tokens, num_heads, hidden_size = x_heads.shape
+    resolved_out_dtype = (
+        out_dtype
+        if out_dtype is not None
+        else (x_heads.dtype if x_heads.dtype in (torch.bfloat16, torch.float16) else torch.bfloat16)
+    )
     if num_tokens == 0:
-        return torch.zeros_like(x_heads)
+        return torch.zeros((0, num_heads, hidden_size), dtype=resolved_out_dtype, device=x_heads.device)
 
     m_rows = num_tokens * num_heads
     top_k = route_weights.shape[-1]
@@ -2132,10 +2320,19 @@ def fp8_mubin_moe_forward(
     half_n = packed_w13.shape[1] // 2
     device = x_heads.device
 
-    hidden = x_heads.reshape(m_rows, hidden_size)
-    if not hidden.is_contiguous():
-        hidden = hidden.contiguous()
-    a1_fp8, a1_scale = per_token_group_quant_fp8_128(hidden)
+    if prequant_a1 is not None:
+        a1_fp8, a1_scale = prequant_a1
+        a1_fp8 = a1_fp8.reshape(m_rows, hidden_size)
+        if a1_fp8.stride(-1) != 1:
+            a1_fp8 = copy_fp8_bytes_(empty_fp8_like_shape((m_rows, hidden_size), device=device), a1_fp8)
+        a1_scale = a1_scale.reshape(m_rows, hidden_size // FP8_BLOCK_SIZE)
+        if a1_scale.stride(-1) != 1:
+            a1_scale = a1_scale.contiguous()
+    else:
+        hidden = x_heads.reshape(m_rows, hidden_size)
+        if not hidden.is_contiguous():
+            hidden = hidden.contiguous()
+        a1_fp8, a1_scale = per_token_group_quant_fp8_128(hidden)
 
     if (
         mubin_buffers is not None
@@ -2146,14 +2343,16 @@ def fp8_mubin_moe_forward(
     ):
         counts_buf, offsets_buf, hist_buf, cursor_buf = mubin_buffers
     else:
+        counts_prepopulated = False
         counts_buf = torch.empty((num_experts,), device=device, dtype=torch.int32)
         offsets_buf = torch.empty((num_experts,), device=device, dtype=torch.int32)
         hist_buf = torch.zeros((num_experts * ROUTING_PAD,), device=device, dtype=torch.int32)
         cursor_buf = torch.zeros((num_experts * ROUTING_PAD,), device=device, dtype=torch.int32)
 
-    _moe_count_experts_kernel[(triton.cdiv(num_routes, 1024),)](
-        route_ids, hist_buf, num_routes, BLOCK=1024, counts_stride=ROUTING_PAD, num_warps=4
-    )
+    if not counts_prepopulated:
+        _moe_count_experts_kernel[(triton.cdiv(num_routes, 1024),)](
+            route_ids, hist_buf, num_routes, BLOCK=1024, counts_stride=ROUTING_PAD, num_warps=4
+        )
     experts_pad = max(16, triton.next_power_of_2(num_experts))
     if experts_pad <= 4096:
         _moe_excl_cumsum_kernel[(1,)](
@@ -2200,6 +2399,8 @@ def fp8_mubin_moe_forward(
         a1_perm,
         a1s_perm,
         num_routes,
+        a1_fp8.stride(0),
+        a1_scale.stride(0),
         K=hidden_size,
         K_BLOCKS=hidden_size // FP8_BLOCK_SIZE,
         BLOCK_D=block_d,
@@ -2224,7 +2425,7 @@ def fp8_mubin_moe_forward(
             num_mp=_MOE_GEMM_NUM_MP,
         )
     else:
-        mm1_out = torch.empty((num_routes, 2 * half_n), device=device, dtype=x_heads.dtype)
+        mm1_out = torch.empty((num_routes, 2 * half_n), device=device, dtype=resolved_out_dtype)
         _mate_ragged_m_moe_gemm_8bit(
             (a1_perm, a1s_perm),
             (packed_w13, packed_w13_scale),
@@ -2253,7 +2454,7 @@ def fp8_mubin_moe_forward(
             num_warps=4,
         )
 
-    mm2_out = torch.empty((num_routes, hidden_size), device=device, dtype=x_heads.dtype)
+    mm2_out = torch.empty((num_routes, hidden_size), device=device, dtype=resolved_out_dtype)
     _mate_ragged_m_moe_gemm_8bit(
         (a2_fp8, a2_scale),
         (w2_nt, w2_nt_scale),
@@ -2268,7 +2469,7 @@ def fp8_mubin_moe_forward(
         num_mp=_MOE_GEMM_NUM_MP,
     )
 
-    out_flat = torch.empty((m_rows, hidden_size), device=device, dtype=x_heads.dtype)
+    out_flat = torch.empty((m_rows, hidden_size), device=device, dtype=resolved_out_dtype)
     _moe_unpermute_weighted_sum_kernel[(triton.cdiv(m_rows, 8), d_tiles)](
         mm2_out,
         inv_perm,

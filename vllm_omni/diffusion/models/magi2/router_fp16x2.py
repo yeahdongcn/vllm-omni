@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+# ruff: noqa: N803
 
 """FP16x2 tensor-core router GEMM for MAGI-2 Multi-Head MoE on MUSA.
 
@@ -28,6 +29,7 @@ __all__ = [
     "DEFAULT_CFG",
     "can_use_router_fp16x2",
     "router_logits_fp16x2",
+    "router_logits_from_fp8_fp16x2",
     "split_gate_fp16",
 ]
 
@@ -37,6 +39,85 @@ DEFAULT_CFG: dict[str, int] = {
     "num_warps": 8,
     "num_stages": 1,
 }
+
+
+@triton.jit
+def _router_logits_from_fp8_kernel(
+    x_fp8_ptr,
+    x_scale_ptr,
+    gh_ptr,
+    gl_ptr,
+    out_ptr,
+    num_tokens,
+    stride_xt,
+    stride_xh,
+    stride_xst,
+    stride_xsh,
+    H: tl.constexpr,
+    D: tl.constexpr,
+    K_GROUPS: tl.constexpr,
+    E: tl.constexpr,
+    E_PAD: tl.constexpr,
+    EVEN_E: tl.constexpr,
+    EVEN_K: tl.constexpr,
+    TWO_DOT: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    pid_m = tl.program_id(0)
+    pid_h = tl.program_id(1)
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_n = tl.arange(0, E_PAD)
+    offs_k = tl.arange(0, BLOCK_K)
+    m_mask = offs_m < num_tokens
+    n_mask = offs_n < E
+
+    x_base = x_fp8_ptr + pid_h.to(tl.int64) * stride_xh
+    xs_base = x_scale_ptr + pid_h.to(tl.int64) * stride_xsh
+    g_base = pid_h * D * E
+    acc = tl.zeros((BLOCK_M, E_PAD), dtype=tl.float32)
+    for k0 in range(0, D, BLOCK_K):
+        kk = k0 + offs_k
+        kg = k0 // 128
+        sc = tl.load(xs_base + offs_m.to(tl.int64) * stride_xst + kg, mask=m_mask, other=0.0).to(tl.float32)
+        if EVEN_K:
+            a_q = tl.load(
+                x_base + offs_m[:, None].to(tl.int64) * stride_xt + kk[None, :],
+                mask=m_mask[:, None],
+                other=0.0,
+            )
+        else:
+            k_mask = kk < D
+            a_q = tl.load(
+                x_base + offs_m[:, None].to(tl.int64) * stride_xt + kk[None, :],
+                mask=m_mask[:, None] & k_mask[None, :],
+                other=0.0,
+            )
+        a16 = (a_q.to(tl.float32) * sc[:, None]).to(tl.float16)
+        g_offs = g_base + kk[:, None] * E + offs_n[None, :]
+        if EVEN_E and EVEN_K:
+            gh = tl.load(gh_ptr + g_offs)
+        elif EVEN_K:
+            gh = tl.load(gh_ptr + g_offs, mask=n_mask[None, :], other=0.0)
+        else:
+            k_mask = kk < D
+            gh = tl.load(gh_ptr + g_offs, mask=k_mask[:, None] & n_mask[None, :], other=0.0)
+        acc = tl.dot(a16, gh, acc)
+        if TWO_DOT:
+            if EVEN_E and EVEN_K:
+                gl = tl.load(gl_ptr + g_offs)
+            elif EVEN_K:
+                gl = tl.load(gl_ptr + g_offs, mask=n_mask[None, :], other=0.0)
+            else:
+                k_mask = kk < D
+                gl = tl.load(gl_ptr + g_offs, mask=k_mask[:, None] & n_mask[None, :], other=0.0)
+            acc = tl.dot(a16, gl, acc)
+
+    out_offs = pid_h.to(tl.int64) * num_tokens * E + offs_m[:, None].to(tl.int64) * E + offs_n[None, :]
+    if EVEN_E:
+        tl.store(out_ptr + out_offs, acc, mask=m_mask[:, None])
+    else:
+        tl.store(out_ptr + out_offs, acc, mask=m_mask[:, None] & n_mask[None, :])
 
 
 @triton.jit
@@ -175,6 +256,75 @@ def router_logits_fp16x2(
         x_heads.stride(0),
         H=num_heads,
         D=d_head,
+        E=num_experts,
+        E_PAD=experts_pad,
+        EVEN_E=(num_experts == experts_pad),
+        EVEN_K=(d_head % block_k == 0),
+        TWO_DOT=two_dot,
+        BLOCK_M=block_m,
+        BLOCK_K=block_k,
+        num_warps=int(resolved["num_warps"]),
+        num_stages=int(resolved["num_stages"]),
+    )
+    return out
+
+
+def router_logits_from_fp8_fp16x2(
+    x_fp8_heads: torch.Tensor,
+    x_scale_heads: torch.Tensor,
+    g_hi: torch.Tensor,
+    g_lo: torch.Tensor | None,
+    *,
+    cfg: dict[str, Any] | None = None,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Compute ``[H, T, E]`` FP32 router logits directly from pre-quantized group-128 FP8 ``[T, H, D]`` inputs."""
+
+    if x_fp8_heads.dtype != torch.float8_e4m3fn:
+        raise TypeError(f"x_fp8_heads must be float8_e4m3fn, got {x_fp8_heads.dtype}")
+    if x_scale_heads.dtype != torch.float32:
+        raise TypeError(f"x_scale_heads must be float32, got {x_scale_heads.dtype}")
+    if g_hi.dtype != torch.float16 or (g_lo is not None and g_lo.dtype != torch.float16):
+        raise TypeError("gate planes must be float16 (use split_gate_fp16)")
+    if x_fp8_heads.ndim != 3 or x_scale_heads.ndim != 3 or g_hi.ndim != 3 or g_hi.shape[1] != x_fp8_heads.shape[2]:
+        raise ValueError("expected x_fp8_heads [T, H, D], x_scale_heads [T, H, D//128], and gate planes [H, D, E]")
+
+    num_tokens, num_heads, d_head = x_fp8_heads.shape
+    if d_head % 128 != 0 or x_scale_heads.shape != (num_tokens, num_heads, d_head // 128):
+        expected_shape = (num_tokens, num_heads, d_head // 128)
+        raise ValueError(f"expected group-128 x_scale_heads {expected_shape}, got {tuple(x_scale_heads.shape)}")
+    if x_fp8_heads.stride(-1) != 1:
+        x_fp8_heads = x_fp8_heads.view(torch.uint8).contiguous().view(torch.float8_e4m3fn)
+    if x_scale_heads.stride(-1) != 1:
+        x_scale_heads = x_scale_heads.contiguous()
+
+    two_dot = g_lo is not None
+    num_experts = g_hi.shape[2]
+    experts_pad = max(16, triton.next_power_of_2(num_experts))
+
+    resolved = {**DEFAULT_CFG, **(cfg or {})}
+    block_m = int(resolved["BLOCK_M"])
+    block_k = min(int(resolved["BLOCK_K"]), 128)
+    if 128 % block_k != 0:
+        block_k = 64
+
+    if out is None:
+        out = torch.empty((num_heads, num_tokens, num_experts), device=x_fp8_heads.device, dtype=torch.float32)
+    grid = (triton.cdiv(num_tokens, block_m), num_heads)
+    _router_logits_from_fp8_kernel[grid](
+        x_fp8_heads,
+        x_scale_heads,
+        g_hi,
+        g_lo if two_dot else g_hi,
+        out,
+        num_tokens,
+        x_fp8_heads.stride(0),
+        x_fp8_heads.stride(1),
+        x_scale_heads.stride(0),
+        x_scale_heads.stride(1),
+        H=num_heads,
+        D=d_head,
+        K_GROUPS=d_head // 128,
         E=num_experts,
         E_PAD=experts_pad,
         EVEN_E=(num_experts == experts_pad),

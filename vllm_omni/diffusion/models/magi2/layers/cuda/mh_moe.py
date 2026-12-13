@@ -15,19 +15,24 @@ from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm_omni.platforms import current_omni_platform
 
 from ...fp8_block128 import (
+    FP8_BLOCK_SIZE,
     ROUTING_PAD,
+    _env_bool,
     can_route_topk_token_major_fused,
     can_use_fp8_mubin_moe,
     copy_fp8_bytes_,
     empty_fp8_like_shape,
     fp8_deepgemm_moe_forward,
+    fp8_ep_packed_dim,
     fp8_mubin_moe_forward,
     fp8_triton_moe_forward,
+    quant_and_pack_fp8_ep_send,
     route_topk_token_major_fused,
     select_fp8_moe_block_m,
     torch_fp8_mh_moe_forward,
 )
-from ...parallel import Magi2ParallelGroup
+from ...parallel import HeadParallelLayout, Magi2ParallelGroup, ep_dispatch, ep_undispatch, replica_token_counts
+from ...router_fp16x2 import router_logits_from_fp8_fp16x2
 from ..native.mh_moe import Magi2MultiHeadMoE as NativeMagi2MultiHeadMoE
 from ..native.mh_moe import (
     Magi2MultiHeadMoEConfig,
@@ -596,7 +601,12 @@ class BF16Magi2MultiHeadMoE(NativeMagi2MultiHeadMoE):
             self._fp8_mubin_buffers = bufs
         return bufs
 
-    def _route_token_major_fp8(self, x_heads: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def _route_token_major_fp8(
+        self,
+        x_heads: torch.Tensor,
+        *,
+        hist_buf: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         if x_heads.shape[0] > 0:
             logits = self._compute_router_logits(x_heads)
             if can_route_topk_token_major_fused(logits, self.top_k, self.config.score_func):
@@ -609,6 +619,7 @@ class BF16Magi2MultiHeadMoE(NativeMagi2MultiHeadMoE):
                     expert_bias=bias,
                     route_norm=self.config.route_norm,
                     route_scale=self.config.route_scale,
+                    hist_buf=hist_buf,
                 )
         probabilities, indices = self._route(x_heads)
         num_tokens, num_heads, _ = x_heads.shape
@@ -618,7 +629,176 @@ class BF16Magi2MultiHeadMoE(NativeMagi2MultiHeadMoE):
         token_major_ids = indices.transpose(0, 1).to(torch.int32, memory_format=torch.contiguous_format)
         route_ids = (token_major_ids + head_offsets.view(1, num_heads, 1)).view(num_tokens * num_heads, self.top_k)
         route_weights = probabilities.transpose(0, 1).reshape(num_tokens * num_heads, self.top_k).contiguous()
+        if hist_buf is not None and route_ids.numel() > 0:
+            counts = torch.bincount(route_ids.reshape(-1), minlength=self.local_flatten_num_experts)
+            hist_buf[::ROUTING_PAD].add_(counts[: self.local_flatten_num_experts].to(torch.int32))
         return route_weights, route_ids
+
+    def _can_use_fp8_ep_dispatch(self, x: torch.Tensor) -> bool:
+        if not (current_omni_platform.is_musa() and x.device.type == "musa"):
+            return False
+        if not self.fp8_block128 or x.dtype not in (torch.bfloat16, torch.float16):
+            return False
+        if self.ep_group.world_size <= 1 or self.ep_group.replicated_sequence:
+            return False
+        if self.d_head < FP8_BLOCK_SIZE or self.d_head % FP8_BLOCK_SIZE != 0:
+            return False
+        if self.num_experts <= 0 or self.num_experts > 512:
+            return False
+        if os.environ.get("MAGI2_DETERMINISTIC", "0") == "1" or torch.compiler.is_compiling():
+            return False
+        backend = (os.environ.get("MAGI2_FP8_MOE_BACKEND") or "auto").strip().lower()
+        if backend not in ("auto", "mubin"):
+            return False
+        if not _env_bool("MAGI2_ROUTER_FP16X2", True) or not _env_bool("MAGI2_FP8_MOE_EP_DISPATCH", True):
+            return False
+        self.prepare_fp8_owned_layout()
+        banks = self._get_owned_fp8_banks()
+        if banks is None:
+            return False
+        return can_use_fp8_mubin_moe(x.view(-1, self.num_heads, self.d_head), banks[0])
+
+    def _forward_fp8_ep_dispatch(self, x: torch.Tensor, sequence_split_sizes: list[int] | None) -> torch.Tensor:
+        out_dtype = x.dtype
+        x_heads = x.view(-1, self.num_heads, self.d_head)
+        num_local_tokens = x_heads.shape[0]
+        total_heads = self.num_heads + self.ep_pad_heads
+        packed_dim, scale_bytes = fp8_ep_packed_dim(self.d_head)
+        scale_end = self.d_head + scale_bytes
+
+        dispatch_group = self.dispatch_group
+        if sequence_split_sizes is not None and (
+            len(sequence_split_sizes) != dispatch_group.world_size
+            or any(type(size) is not int or size < 0 for size in sequence_split_sizes)
+            or sequence_split_sizes[dispatch_group.rank] != num_local_tokens
+        ):
+            raise ValueError("EP sequence split sizes do not describe the local tensor")
+        if sequence_split_sizes is None:
+            local_size = torch.tensor([num_local_tokens], dtype=torch.int64, device=x.device)
+            gathered_sizes = [torch.empty_like(local_size) for _ in range(dispatch_group.world_size)]
+            torch.distributed.all_gather(gathered_sizes, local_size, group=dispatch_group.group)
+            sequence_split_sizes = [int(size.item()) for size in gathered_sizes]
+        replicas = self.dispatch_replicas
+        if replicas > 1:
+            size = self.ep_group.world_size
+            runs = [sequence_split_sizes[start : start + size] for start in range(0, len(sequence_split_sizes), size)]
+            if len({sum(run) for run in runs}) != 1:
+                dispatch_group, replicas = self.ep_group, 1
+                sequence_split_sizes = runs[self.dispatch_group.rank // size]
+
+        token_counts = tuple(sequence_split_sizes)
+        layout = (
+            HeadParallelLayout(token_counts, dispatch_group.rank)
+            if replicas == 1
+            else HeadParallelLayout(token_counts, dispatch_group.rank, replica_token_counts(token_counts, replicas))
+        )
+        shards = layout.shards
+        local_heads = total_heads // shards
+
+        send_buf, pre_permuted = quant_and_pack_fp8_ep_send(
+            x_heads,
+            pad_heads=self.ep_pad_heads,
+            replicas=replicas,
+            shards=shards,
+            local_parts=layout.local_parts,
+        )
+        if pre_permuted:
+            recv_packed = send_buf.new_empty((layout.owned_tokens, local_heads, packed_dim))
+            if layout.total_tokens:
+                row_width = local_heads * packed_dim
+                if replicas == 1:
+                    in_splits = [num_local_tokens * row_width] * shards
+                    out_splits = [count * row_width for count in layout.token_counts]
+                else:
+                    in_splits = [count * row_width for count in layout.local_parts for _ in range(shards)]
+                    out_splits = [count * row_width for count in layout.owned_counts]
+                torch.distributed.all_to_all_single(
+                    recv_packed.view(-1),
+                    send_buf.view(-1),
+                    output_split_sizes=out_splits,
+                    input_split_sizes=in_splits,
+                    group=dispatch_group.group,
+                )
+        else:
+            recv_packed = ep_dispatch(send_buf, dispatch_group, sequence_split_sizes, replicas)
+
+        owned_tokens = recv_packed.shape[0]
+        if not self.has_real_moe_heads or owned_tokens == 0:
+            local_out = torch.zeros((owned_tokens, self.local_num_heads, self.d_head), dtype=out_dtype, device=x.device)
+        else:
+            # Zero-copy 16B-aligned strided views into recv_packed ([owned_tokens, local_num_heads, 272] uint8):
+            # router_logits_from_fp8_fp16x2 and _moe_gather_a1_coalesced_kernel preserve full LDG.128 vectorization.
+            recv_q_fp8 = recv_packed[:, :, : self.d_head].view(torch.float8_e4m3fn)
+            recv_s_f32 = recv_packed[:, :, self.d_head : scale_end].view(torch.float32)
+
+            g_hi, g_lo = self._router_gate()
+            logits = router_logits_from_fp8_fp16x2(recv_q_fp8, recv_s_f32, g_hi, g_lo)
+            mubin_bufs = self._get_fp8_mubin_buffers(x.device)
+            use_hist = _env_bool("MAGI2_FUSED_MOE_TOPK_COUNT", True) and can_route_topk_token_major_fused(
+                logits, self.top_k, self.config.score_func
+            )
+            bias_source = (os.environ.get("MAGI2_ROUTER_BIAS_SOURCE") or "ema").strip().lower()
+            bias_tensor = self.router.expert_bias if bias_source == "main" else self.router.expert_bias_ema
+            bias = bias_tensor.view(self.local_num_heads, self.num_experts)
+            if can_route_topk_token_major_fused(logits, self.top_k, self.config.score_func):
+                route_weights, route_ids = route_topk_token_major_fused(
+                    logits,
+                    self.top_k,
+                    expert_bias=bias,
+                    route_norm=self.config.route_norm,
+                    route_scale=self.config.route_scale,
+                    hist_buf=mubin_bufs[2] if use_hist else None,
+                )
+            else:
+                probs, indices = self._compute_topk_probs_and_indices(
+                    logits,
+                    self.top_k,
+                    score_func=self.config.score_func,
+                    expert_bias=bias,
+                    route_norm=self.config.route_norm,
+                )
+                probs = probs * self.config.route_scale
+                head_offsets = torch.arange(
+                    0, self.local_flatten_num_experts, self.num_experts, device=x.device, dtype=torch.int32
+                )
+                tm_ids = indices.transpose(0, 1).to(torch.int32, memory_format=torch.contiguous_format)
+                route_ids = (tm_ids + head_offsets.view(1, self.local_num_heads, 1)).view(
+                    owned_tokens * self.local_num_heads, self.top_k
+                )
+                route_weights = (
+                    probs.transpose(0, 1).reshape(owned_tokens * self.local_num_heads, self.top_k).contiguous()
+                )
+                use_hist = False
+
+            banks = self._get_owned_fp8_banks()
+            assert banks is not None
+            packed_w13, packed_w13_s, w2_nt, w2_nt_s = banks
+            recv_flat = recv_packed.view(owned_tokens * self.local_num_heads, packed_dim)
+            a1_fp8_2d = recv_flat[:, : self.d_head].view(torch.float8_e4m3fn)
+            a1_scale_2d = recv_flat[:, self.d_head : scale_end].view(torch.float32)
+            local_out = fp8_mubin_moe_forward(
+                recv_q_fp8,
+                route_weights,
+                route_ids,
+                packed_w13,
+                packed_w13_s,
+                w2_nt,
+                w2_nt_s,
+                mubin_bufs,
+                prequant_a1=(a1_fp8_2d, a1_scale_2d),
+                counts_prepopulated=use_hist,
+                out_dtype=out_dtype,
+            )
+
+        output = ep_undispatch(local_out, dispatch_group, sequence_split_sizes, replicas)
+        if self.ep_pad_heads:
+            output = output[:, : self.num_heads]
+        return output.reshape(-1, self.num_heads * self.d_head)
+
+    def forward(self, x: torch.Tensor, sequence_split_sizes: list[int] | None = None) -> torch.Tensor:
+        if self._can_use_fp8_ep_dispatch(x):
+            return self._forward_fp8_ep_dispatch(x, sequence_split_sizes)
+        return super().forward(x, sequence_split_sizes)
 
     def _run_fp8_moe_local_forward(self, x_heads: torch.Tensor) -> torch.Tensor:
         backend = (os.environ.get("MAGI2_FP8_MOE_BACKEND") or "auto").strip().lower()
@@ -635,7 +815,11 @@ class BF16Magi2MultiHeadMoE(NativeMagi2MultiHeadMoE):
             if banks is not None:
                 packed_w13, packed_w13_s, w2_nt, w2_nt_s = banks
                 if backend in ("auto", "mubin") and can_use_fp8_mubin_moe(x_heads, packed_w13):
-                    route_weights, route_ids = self._route_token_major_fp8(x_heads)
+                    mubin_bufs = self._get_fp8_mubin_buffers(x_heads.device)
+                    use_hist = _env_bool("MAGI2_FUSED_MOE_TOPK_COUNT", True)
+                    route_weights, route_ids = self._route_token_major_fp8(
+                        x_heads, hist_buf=mubin_bufs[2] if use_hist else None
+                    )
                     return fp8_mubin_moe_forward(
                         x_heads,
                         route_weights,
@@ -644,7 +828,8 @@ class BF16Magi2MultiHeadMoE(NativeMagi2MultiHeadMoE):
                         packed_w13_s,
                         w2_nt,
                         w2_nt_s,
-                        self._get_fp8_mubin_buffers(x_heads.device),
+                        mubin_bufs,
+                        counts_prepopulated=use_hist,
                     )
                 probabilities, indices = self._route(x_heads)
                 if backend == "deepgemm":
@@ -803,12 +988,7 @@ class BF16Magi2MultiHeadMoE(NativeMagi2MultiHeadMoE):
     def _get_fp8_route_buffers(self, route_count: int, block_m: int, device: torch.device):
         cached = self._fp8_route_buffers
         capacity = math.ceil((route_count + self.local_flatten_num_experts * (block_m - 1)) / block_m) * block_m
-        if (
-            cached is None
-            or cached[0] != block_m
-            or cached[1][0].numel() != capacity
-            or cached[1][0].device != device
-        ):
+        if cached is None or cached[0] != block_m or cached[1][0].numel() != capacity or cached[1][0].device != device:
             bufs = _allocate_bf16_route_buffers(route_count, self.local_flatten_num_experts, block_m, device)
             self._fp8_route_buffers = (block_m, bufs)
             return bufs
