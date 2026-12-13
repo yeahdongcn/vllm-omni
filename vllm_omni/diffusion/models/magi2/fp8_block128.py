@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+# ruff: noqa: N803
 
 """W8A8 FP8 E4M3 block-128 quantization support for MAGI-2 Preview.
 
@@ -815,6 +816,396 @@ def fp8_block128_moe_input_proj(
         shared_fc1.reshape(*orig_shape[:-1], shared_w.shape[0]),
         mod_fc1.reshape(*orig_shape[:-1], mod_w_3d.shape[1]),
     )
+
+
+@triton.jit
+def _multimodal_rmsnorm_and_fp8_group128_quant_kernel(  # noqa: N803
+    x_ptr,
+    norm_w_ptr,
+    perm_mod_ptr,
+    out_q_ptr,
+    out_s_ptr,
+    num_rows,
+    stride_xt,
+    eps,
+    H: tl.constexpr,
+    NUM_GROUPS: tl.constexpr,
+    GROUPS_PAD: tl.constexpr,
+    MULTI_MOD: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    if pid >= num_rows:
+        return
+    row_i64 = pid.to(tl.int64)
+    g_ids = tl.arange(0, GROUPS_PAD)
+    g_mask = g_ids < NUM_GROUPS
+    g_cols = tl.arange(0, 128)
+    col_2d = g_ids[:, None] * 128 + g_cols[None, :]
+    m_2d = g_mask[:, None]
+
+    x_2d = tl.load(x_ptr + row_i64 * stride_xt + col_2d, mask=m_2d, other=0.0).to(tl.float32)
+    ss = tl.sum(x_2d * x_2d)
+    inv_rms = tl.rsqrt(ss * (1.0 / H) + eps)
+
+    if MULTI_MOD:
+        mod = tl.load(perm_mod_ptr + row_i64).to(tl.int64)
+        w_base = norm_w_ptr + mod * H
+    else:
+        w_base = norm_w_ptr
+    w_2d = tl.load(w_base + col_2d, mask=m_2d, other=0.0).to(tl.float32)
+    normed = (x_2d * inv_rms * (w_2d + 1.0)).to(x_ptr.dtype.element_ty).to(tl.float32)
+
+    amax = tl.maximum(tl.max(tl.abs(normed), axis=1), 1e-10)
+    scale = amax / 448.0
+    q = tl.minimum(tl.maximum(normed / scale[:, None], -448.0), 448.0).to(out_q_ptr.dtype.element_ty)
+
+    tl.store(out_q_ptr + row_i64 * H + col_2d, q, mask=m_2d)
+    tl.store(out_s_ptr + row_i64 * NUM_GROUPS + g_ids, scale, mask=g_mask)
+
+
+def multimodal_rmsnorm_and_fp8_128(
+    x_2d: torch.Tensor,
+    norm_weight: torch.Tensor,
+    permuted_modality_mapping: torch.Tensor,
+    *,
+    num_modality: int,
+    eps: float = 1e-6,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fuse 1- or N-modality ``(weight + 1)`` RMSNorm with dynamic group-128 FP8 quantization."""
+    if x_2d.ndim != 2 or x_2d.shape[1] % FP8_BLOCK_SIZE != 0:
+        raise ValueError(f"Expected 2D input with H divisible by {FP8_BLOCK_SIZE}, got {tuple(x_2d.shape)}")
+    m, h = x_2d.shape
+    num_groups = h // FP8_BLOCK_SIZE
+    if m == 0:
+        return (
+            empty_fp8_like_shape((0, h), device=x_2d.device),
+            torch.empty((0, num_groups), dtype=torch.float32, device=x_2d.device),
+        )
+    if (
+        HAS_TRITON
+        and current_omni_platform.is_musa()
+        and x_2d.device.type == "musa"
+        and x_2d.stride(-1) == 1
+        and h <= 8192
+    ):
+        w_c = norm_weight if norm_weight.is_contiguous() else norm_weight.contiguous()
+        pm_c = (
+            permuted_modality_mapping
+            if permuted_modality_mapping.is_contiguous()
+            else permuted_modality_mapping.contiguous()
+        )
+        out_q = empty_fp8_like_shape((m, h), device=x_2d.device)
+        out_s = torch.empty((m, num_groups), dtype=torch.float32, device=x_2d.device)
+        groups_pad = max(1, triton.next_power_of_2(num_groups))
+        num_warps = 8 if groups_pad >= 16 else 4
+        _multimodal_rmsnorm_and_fp8_group128_quant_kernel[(m,)](
+            x_2d,
+            w_c,
+            pm_c,
+            out_q,
+            out_s,
+            m,
+            x_2d.stride(0),
+            float(eps),
+            H=h,
+            NUM_GROUPS=num_groups,
+            GROUPS_PAD=groups_pad,
+            MULTI_MOD=(num_modality > 1),
+            num_warps=num_warps,
+        )
+        return out_q, out_s
+
+    x_f32 = x_2d.float()
+    normed = x_f32 * torch.rsqrt(x_f32.square().mean(dim=-1, keepdim=True) + float(eps))
+    if num_modality == 1:
+        normed = normed * (norm_weight.view(1, h).float() + 1.0)
+    else:
+        w_mod = (norm_weight.view(num_modality, h).float() + 1.0).index_select(0, permuted_modality_mapping)
+        normed = normed * w_mod
+    return quantize_activation_per_token_group128_torch(normed.to(x_2d.dtype), group_size=FP8_BLOCK_SIZE)
+
+
+def _fp8_block128_moe_norm_input_proj_fake(
+    x_2d: torch.Tensor,
+    norm_weight: torch.Tensor,
+    permuted_modality_mapping: torch.Tensor,
+    split_w: torch.Tensor,
+    split_ws: torch.Tensor,
+    shared_w: torch.Tensor,
+    shared_ws: torch.Tensor,
+    mod_w_3d: torch.Tensor,
+    mod_ws_3d: torch.Tensor,
+    group_size_i32: torch.Tensor,
+    num_modality: int,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    del norm_weight, permuted_modality_mapping, split_ws, shared_ws, mod_ws_3d, group_size_i32, num_modality, eps
+    out_dtype = x_2d.dtype if x_2d.dtype in (torch.bfloat16, torch.float16, torch.float32) else torch.bfloat16
+    m = x_2d.shape[0]
+    return (
+        x_2d.new_empty((m, split_w.shape[0]), dtype=out_dtype),
+        x_2d.new_empty((m, shared_w.shape[0]), dtype=out_dtype),
+        x_2d.new_empty((m, mod_w_3d.shape[1]), dtype=out_dtype),
+    )
+
+
+def _fp8_block128_moe_norm_input_proj_impl(
+    x_2d: torch.Tensor,
+    norm_weight: torch.Tensor,
+    permuted_modality_mapping: torch.Tensor,
+    split_w: torch.Tensor,
+    split_ws: torch.Tensor,
+    shared_w: torch.Tensor,
+    shared_ws: torch.Tensor,
+    mod_w_3d: torch.Tensor,
+    mod_ws_3d: torch.Tensor,
+    group_size_i32: torch.Tensor,
+    num_modality: int,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    m, _ = x_2d.shape
+    out_dtype = x_2d.dtype if x_2d.dtype in (torch.bfloat16, torch.float16, torch.float32) else torch.bfloat16
+    if m == 0:
+        return (
+            torch.empty((0, split_w.shape[0]), dtype=out_dtype, device=x_2d.device),
+            torch.empty((0, shared_w.shape[0]), dtype=out_dtype, device=x_2d.device),
+            torch.empty((0, mod_w_3d.shape[1]), dtype=out_dtype, device=x_2d.device),
+        )
+    x_q, x_s = multimodal_rmsnorm_and_fp8_128(
+        x_2d,
+        norm_weight,
+        permuted_modality_mapping,
+        num_modality=int(num_modality),
+        eps=float(eps),
+    )
+    routed_out = _fp8_dense_gemm_nt_prequant(x_q, x_s, split_w, split_ws, out_dtype)
+    shared_fc1_out = _fp8_dense_gemm_nt_prequant(x_q, x_s, shared_w, shared_ws, out_dtype)
+    mod_fc1_out = _fp8_grouped_gemm_prequant(x_q, x_s, mod_w_3d, mod_ws_3d, group_size_i32, out_dtype)
+    return routed_out, shared_fc1_out, mod_fc1_out
+
+
+if _magi_register_custom_op is not None:
+    _fp8_block128_moe_norm_input_proj_op = _magi_register_custom_op(
+        name="magi2::fp8_block128_moe_norm_input_proj",
+        mutates_args=(),
+        infer_output_meta_fn=_fp8_block128_moe_norm_input_proj_fake,
+        is_compute_sensitive=True,
+    )(_fp8_block128_moe_norm_input_proj_impl)
+else:
+    _fp8_block128_moe_norm_input_proj_op = torch.library.custom_op(
+        "magi2::fp8_block128_moe_norm_input_proj",
+        mutates_args=(),
+    )(_fp8_block128_moe_norm_input_proj_impl)
+    _fp8_block128_moe_norm_input_proj_op.register_fake(_fp8_block128_moe_norm_input_proj_fake)
+
+
+def fp8_block128_moe_norm_input_proj(
+    tensor: torch.Tensor,
+    norm_weight: torch.Tensor,
+    permuted_modality_mapping: torch.Tensor,
+    split_w: torch.Tensor,
+    split_ws: torch.Tensor,
+    shared_w: torch.Tensor,
+    shared_ws: torch.Tensor,
+    mod_w_3d: torch.Tensor,
+    mod_ws_3d: torch.Tensor,
+    group_size_i32: torch.Tensor,
+    *,
+    num_modality: int,
+    eps: float = 1e-6,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Fuse ``pre_norm`` + single-quant group-128 FP8 + ``(split_linear, shared_fc1, mod_shared_fc1)``."""
+    orig_shape = tensor.shape
+    rows_per_token = math.prod(orig_shape[1:-1]) if tensor.ndim > 2 else 1
+    x_2d = tensor.reshape(-1, orig_shape[-1])
+    eff_group_size = group_size_i32 if rows_per_token == 1 else (group_size_i32 * rows_per_token)
+    eff_perm_mod = (
+        permuted_modality_mapping
+        if rows_per_token == 1
+        else permuted_modality_mapping.repeat_interleave(rows_per_token)
+    )
+    routed, shared_fc1, mod_fc1 = _fp8_block128_moe_norm_input_proj_op(
+        x_2d,
+        norm_weight,
+        eff_perm_mod,
+        split_w,
+        split_ws,
+        shared_w,
+        shared_ws,
+        mod_w_3d,
+        mod_ws_3d,
+        eff_group_size,
+        int(num_modality),
+        float(eps),
+    )
+    return (
+        routed.reshape(*orig_shape[:-1], split_w.shape[0]),
+        shared_fc1.reshape(*orig_shape[:-1], shared_w.shape[0]),
+        mod_fc1.reshape(*orig_shape[:-1], mod_w_3d.shape[1]),
+    )
+
+
+def _fp8_block128_dense_mlp_single_fake(
+    x_2d: torch.Tensor,
+    norm_weight: torch.Tensor,
+    up_w: torch.Tensor,
+    up_ws: torch.Tensor,
+    down_w: torch.Tensor,
+    down_ws: torch.Tensor,
+    eps: float,
+) -> torch.Tensor:
+    del norm_weight, up_w, up_ws, down_ws, eps
+    out_dtype = x_2d.dtype if x_2d.dtype in (torch.bfloat16, torch.float16, torch.float32) else torch.bfloat16
+    return x_2d.new_empty((x_2d.shape[0], down_w.shape[0]), dtype=out_dtype)
+
+
+def _fp8_block128_dense_mlp_single_impl(
+    x_2d: torch.Tensor,
+    norm_weight: torch.Tensor,
+    up_w: torch.Tensor,
+    up_ws: torch.Tensor,
+    down_w: torch.Tensor,
+    down_ws: torch.Tensor,
+    eps: float,
+) -> torch.Tensor:
+    out_dtype = x_2d.dtype if x_2d.dtype in (torch.bfloat16, torch.float16, torch.float32) else torch.bfloat16
+    if x_2d.shape[0] == 0:
+        return torch.empty((0, down_w.shape[0]), dtype=out_dtype, device=x_2d.device)
+    x_q, x_s = multimodal_rmsnorm_and_fp8_128(
+        x_2d,
+        norm_weight,
+        norm_weight,
+        num_modality=1,
+        eps=float(eps),
+    )
+    up_out = _fp8_dense_gemm_nt_prequant(x_q, x_s, up_w, up_ws, out_dtype)
+    h_q, h_s = interleaved_swiglu7_and_fp8_128(up_out)
+    return _fp8_dense_gemm_nt_prequant(h_q, h_s, down_w, down_ws, out_dtype)
+
+
+def _fp8_block128_dense_mlp_grouped_fake(
+    x_2d: torch.Tensor,
+    norm_weight: torch.Tensor,
+    permuted_modality_mapping: torch.Tensor,
+    group_size_i32: torch.Tensor,
+    up_w_3d: torch.Tensor,
+    up_ws_3d: torch.Tensor,
+    down_w_3d: torch.Tensor,
+    down_ws_3d: torch.Tensor,
+    num_modality: int,
+    eps: float,
+) -> torch.Tensor:
+    del norm_weight, permuted_modality_mapping, group_size_i32, up_w_3d, up_ws_3d, down_ws_3d, num_modality, eps
+    out_dtype = x_2d.dtype if x_2d.dtype in (torch.bfloat16, torch.float16, torch.float32) else torch.bfloat16
+    return x_2d.new_empty((x_2d.shape[0], down_w_3d.shape[1]), dtype=out_dtype)
+
+
+def _fp8_block128_dense_mlp_grouped_impl(
+    x_2d: torch.Tensor,
+    norm_weight: torch.Tensor,
+    permuted_modality_mapping: torch.Tensor,
+    group_size_i32: torch.Tensor,
+    up_w_3d: torch.Tensor,
+    up_ws_3d: torch.Tensor,
+    down_w_3d: torch.Tensor,
+    down_ws_3d: torch.Tensor,
+    num_modality: int,
+    eps: float,
+) -> torch.Tensor:
+    out_dtype = x_2d.dtype if x_2d.dtype in (torch.bfloat16, torch.float16, torch.float32) else torch.bfloat16
+    if x_2d.shape[0] == 0:
+        return torch.empty((0, down_w_3d.shape[1]), dtype=out_dtype, device=x_2d.device)
+    x_q, x_s = multimodal_rmsnorm_and_fp8_128(
+        x_2d,
+        norm_weight,
+        permuted_modality_mapping,
+        num_modality=int(num_modality),
+        eps=float(eps),
+    )
+    up_out = _fp8_grouped_gemm_prequant(x_q, x_s, up_w_3d, up_ws_3d, group_size_i32, out_dtype)
+    h_q, h_s = interleaved_swiglu7_and_fp8_128(up_out)
+    return _fp8_grouped_gemm_prequant(h_q, h_s, down_w_3d, down_ws_3d, group_size_i32, out_dtype)
+
+
+if _magi_register_custom_op is not None:
+    _fp8_block128_dense_mlp_single_op = _magi_register_custom_op(
+        name="magi2::fp8_block128_dense_mlp_single",
+        mutates_args=(),
+        infer_output_meta_fn=_fp8_block128_dense_mlp_single_fake,
+        is_compute_sensitive=True,
+    )(_fp8_block128_dense_mlp_single_impl)
+    _fp8_block128_dense_mlp_grouped_op = _magi_register_custom_op(
+        name="magi2::fp8_block128_dense_mlp_grouped",
+        mutates_args=(),
+        infer_output_meta_fn=_fp8_block128_dense_mlp_grouped_fake,
+        is_compute_sensitive=True,
+    )(_fp8_block128_dense_mlp_grouped_impl)
+else:
+    _fp8_block128_dense_mlp_single_op = torch.library.custom_op(
+        "magi2::fp8_block128_dense_mlp_single",
+        mutates_args=(),
+    )(_fp8_block128_dense_mlp_single_impl)
+    _fp8_block128_dense_mlp_single_op.register_fake(_fp8_block128_dense_mlp_single_fake)
+    _fp8_block128_dense_mlp_grouped_op = torch.library.custom_op(
+        "magi2::fp8_block128_dense_mlp_grouped",
+        mutates_args=(),
+    )(_fp8_block128_dense_mlp_grouped_impl)
+    _fp8_block128_dense_mlp_grouped_op.register_fake(_fp8_block128_dense_mlp_grouped_fake)
+
+
+def fp8_block128_dense_mlp_single(
+    tensor: torch.Tensor,
+    norm_weight: torch.Tensor,
+    up_w: torch.Tensor,
+    up_ws: torch.Tensor,
+    down_w: torch.Tensor,
+    down_ws: torch.Tensor,
+    *,
+    eps: float = 1e-6,
+) -> torch.Tensor:
+    """Run fused 1-modality ``RMSNorm + FP8 quant + up_gate_proj + SwiGLU7 + FP8 quant + down_proj``."""
+    orig_shape = tensor.shape
+    x_2d = tensor.reshape(-1, orig_shape[-1])
+    out = _fp8_block128_dense_mlp_single_op(x_2d, norm_weight, up_w, up_ws, down_w, down_ws, float(eps))
+    return out.reshape(*orig_shape[:-1], down_w.shape[0])
+
+
+def fp8_block128_dense_mlp_grouped(
+    tensor: torch.Tensor,
+    norm_weight: torch.Tensor,
+    permuted_modality_mapping: torch.Tensor,
+    group_size_i32: torch.Tensor,
+    up_w_3d: torch.Tensor,
+    up_ws_3d: torch.Tensor,
+    down_w_3d: torch.Tensor,
+    down_ws_3d: torch.Tensor,
+    *,
+    num_modality: int,
+    eps: float = 1e-6,
+) -> torch.Tensor:
+    """Run fused N-modality ``RMSNorm + FP8 quant + up_gate_proj + SwiGLU7 + FP8 quant + down_proj``."""
+    orig_shape = tensor.shape
+    rows_per_token = math.prod(orig_shape[1:-1]) if tensor.ndim > 2 else 1
+    x_2d = tensor.reshape(-1, orig_shape[-1])
+    eff_group_size = group_size_i32 if rows_per_token == 1 else (group_size_i32 * rows_per_token)
+    eff_perm_mod = (
+        permuted_modality_mapping
+        if rows_per_token == 1
+        else permuted_modality_mapping.repeat_interleave(rows_per_token)
+    )
+    out = _fp8_block128_dense_mlp_grouped_op(
+        x_2d,
+        norm_weight,
+        eff_perm_mod,
+        eff_group_size,
+        up_w_3d,
+        up_ws_3d,
+        down_w_3d,
+        down_ws_3d,
+        int(num_modality),
+        float(eps),
+    )
+    return out.reshape(*orig_shape[:-1], down_w_3d.shape[1])
 
 
 @triton.jit

@@ -41,7 +41,10 @@ from .fp8_block128 import (
     FP8_BLOCK_SIZE,
     copy_fp8_bytes_,
     dequantize_fp8_block128,
+    fp8_block128_dense_mlp_grouped,
+    fp8_block128_dense_mlp_single,
     fp8_block128_moe_input_proj,
+    fp8_block128_moe_norm_input_proj,
     fp8_block128_shared_experts_tail,
 )
 from .layers import (
@@ -194,7 +197,8 @@ class Magi2Attention(nn.Module):
             and self.num_heads_q % self.ulysses_head_shards == 0
             and self.num_heads_kv % self.ulysses_head_shards == 0
             and inv_perm is not None
-            and rope.shape[-1] == 128
+            and 0 <= rope.shape[-1] <= 128
+            and rope.shape[-1] % 2 == 0
             and (self.num_modality == 1 or perm_mod is not None)
         ):
             from .layers.musa.fp8_attention_ops import (
@@ -392,6 +396,69 @@ class Magi2MLP(nn.Module):
         )
 
     def forward(self, hidden_states: torch.Tensor, dispatcher: ModalityDispatcher) -> torch.Tensor:
+        if (
+            current_omni_platform.is_musa()
+            and hidden_states.device.type == "musa"
+            and _env_flag_enabled("MAGI2_FUSED_DENSE_MLP", True)
+            and self.up_gate_proj.fp8_block128
+            and self.down_proj.fp8_block128
+            and self.up_gate_proj.weight_scale_inv is not None
+            and self.down_proj.weight_scale_inv is not None
+            and self.up_gate_proj.bias is None
+            and self.down_proj.bias is None
+            and self.up_gate_proj.tp_group.world_size == 1
+            and self.down_proj.tp_group.world_size == 1
+            and hidden_states.shape[-1] % FP8_BLOCK_SIZE == 0
+            and self.intermediate_size % FP8_BLOCK_SIZE == 0
+            and self.pre_norm.num_patterns == 1
+        ):
+            num_mod = self.pre_norm.num_modality
+            up_u8 = self.up_gate_proj.weight.view(torch.uint8).view(
+                num_mod, self.up_gate_proj.local_out_features, self.up_gate_proj.local_in_features
+            )
+            up_ws = self.up_gate_proj.weight_scale_inv.view(
+                num_mod,
+                self.up_gate_proj.local_out_features // FP8_BLOCK_SIZE,
+                self.up_gate_proj.local_in_features // FP8_BLOCK_SIZE,
+            )
+            down_u8 = self.down_proj.weight.view(torch.uint8).view(
+                num_mod, self.down_proj.local_out_features, self.down_proj.local_in_features
+            )
+            down_ws = self.down_proj.weight_scale_inv.view(
+                num_mod,
+                self.down_proj.local_out_features // FP8_BLOCK_SIZE,
+                self.down_proj.local_in_features // FP8_BLOCK_SIZE,
+            )
+            if num_mod == 1:
+                return fp8_block128_dense_mlp_single(
+                    hidden_states,
+                    self.pre_norm.weight,
+                    up_u8[0].view(torch.float8_e4m3fn),
+                    up_ws[0],
+                    down_u8[0].view(torch.float8_e4m3fn),
+                    down_ws[0],
+                    eps=self.pre_norm.eps,
+                )
+            perm_mod = getattr(dispatcher, "permuted_modality_mapping", None)
+            group_size = getattr(dispatcher, "group_size", None)
+            if (
+                perm_mod is not None
+                and group_size is not None
+                and group_size.device == hidden_states.device
+                and dispatcher.num_modalities == num_mod
+            ):
+                return fp8_block128_dense_mlp_grouped(
+                    hidden_states,
+                    self.pre_norm.weight,
+                    perm_mod,
+                    group_size,
+                    up_u8.view(torch.float8_e4m3fn),
+                    up_ws,
+                    down_u8.view(torch.float8_e4m3fn),
+                    down_ws,
+                    num_modality=num_mod,
+                    eps=self.pre_norm.eps,
+                )
         hidden_states = self.pre_norm(hidden_states, dispatcher)
         hidden_states = self.up_gate_proj(hidden_states, dispatcher)
         hidden_states = swiglu7(hidden_states)
@@ -664,6 +731,46 @@ class Magi2MultiHeadMoELayer(nn.Module):
         hidden_states: torch.Tensor,
         dispatcher: ModalityDispatcher,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        perm_mod = getattr(dispatcher, "permuted_modality_mapping", None)
+        if (
+            current_omni_platform.is_musa()
+            and hidden_states.device.type == "musa"
+            and _env_flag_enabled("MAGI2_FUSED_MOE_PRENORM_QUANT", True)
+            and self._can_fuse_fp8_input_proj(hidden_states, dispatcher)
+            and perm_mod is not None
+            and perm_mod.device == hidden_states.device
+            and hidden_states.shape[-1] % FP8_BLOCK_SIZE == 0
+            and self.pre_norm.num_patterns == 1
+        ):
+            mod_linear = self.modality_specific_shared_expert_fc1
+            assert self.split_linear.weight_scale_inv is not None
+            assert self.shared_expert_fc1.weight_scale_inv is not None
+            assert mod_linear.weight_scale_inv is not None
+            mod_w_u8 = mod_linear.weight.view(torch.uint8).view(
+                mod_linear.num_experts,
+                mod_linear.local_out_features,
+                mod_linear.local_in_features,
+            )
+            mod_ws = mod_linear.weight_scale_inv.view(
+                mod_linear.num_experts,
+                mod_linear.local_out_features // FP8_BLOCK_SIZE,
+                mod_linear.local_in_features // FP8_BLOCK_SIZE,
+            )
+            return fp8_block128_moe_norm_input_proj(
+                hidden_states,
+                self.pre_norm.weight,
+                perm_mod,
+                self.split_linear.weight,
+                self.split_linear.weight_scale_inv,
+                self.shared_expert_fc1.weight,
+                self.shared_expert_fc1.weight_scale_inv,
+                mod_w_u8.view(torch.float8_e4m3fn),
+                mod_ws,
+                dispatcher.group_size,
+                num_modality=self.pre_norm.num_modality,
+                eps=self.pre_norm.eps,
+            )
+
         normalized = self.pre_norm(hidden_states, dispatcher)
         if self._can_fuse_fp8_input_proj(normalized, dispatcher):
             mod_linear = self.modality_specific_shared_expert_fc1

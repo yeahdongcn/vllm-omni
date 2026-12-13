@@ -81,14 +81,19 @@ def test_fp8_ulysses_block_plan_partitions_tokens_and_subblocks_monotonically(
 @pytest.mark.cpu
 @pytest.mark.parametrize("world_size", [1, 4, 8])
 @pytest.mark.parametrize("num_modality", [1, 3])
-def test_fused_qkv_norm_rope_pack_cpu_fallback_matches_reference(world_size: int, num_modality: int) -> None:
-    gen = torch.Generator().manual_seed(41 + world_size + num_modality)
+@pytest.mark.parametrize("rope_dim", [96, 128])
+def test_fused_qkv_norm_rope_pack_cpu_fallback_matches_reference(
+    world_size: int,
+    num_modality: int,
+    rope_dim: int,
+) -> None:
+    gen = torch.Generator().manual_seed(41 + world_size + num_modality + rope_dim)
     tokens = 29
     hq, hkv, d = 8, 8, 128
     qkv = torch.randn(tokens, (hq + 2 * hkv) * d, generator=gen, dtype=torch.bfloat16)
     qw = torch.randn(num_modality * d, generator=gen, dtype=torch.float32) * 0.2
     kw = torch.randn(num_modality * d, generator=gen, dtype=torch.float32) * 0.2
-    rope = torch.randn(tokens, d, generator=gen, dtype=torch.float32)
+    rope = torch.randn(tokens, rope_dim, generator=gen, dtype=torch.float32)
     disp = _make_modality_dispatcher(tokens, num_modality, seed=77)
 
     q_v, k_v, v_v = fp8_attn.fused_qkv_norm_rope_ulysses_pack(
@@ -163,10 +168,12 @@ def test_fp8_attn_output_proj_cpu_compiled_matches_eager(num_modality: int) -> N
 @hardware_test(res={"musa": "S5000"}, num_cards=1)
 @pytest.mark.parametrize("world_size", [1, 8])
 @pytest.mark.parametrize("num_modality", [1, 3])
+@pytest.mark.parametrize("rope_dim", [96, 128])
 def test_real_musa_fused_project_and_output_match_unfused_and_replay_musa_graph(
     monkeypatch: pytest.MonkeyPatch,
     world_size: int,
     num_modality: int,
+    rope_dim: int,
 ) -> None:
     if not hasattr(torch, "musa") or not torch.musa.is_available():
         pytest.skip("requires a MUSA device")
@@ -179,7 +186,7 @@ def test_real_musa_fused_project_and_output_match_unfused_and_replay_musa_graph(
         multimodal_layers=(0,) if num_modality == 3 else (),
         fp8_config=Magi2Fp8Block128Config(enabled=True),
     )
-    gen = torch.Generator().manual_seed(2026 + world_size + num_modality)
+    gen = torch.Generator().manual_seed(2026 + world_size + num_modality + rope_dim)
     module = Magi2Attention(cfg, num_modality=num_modality).to("musa")
     with torch.no_grad():
         for name, param in module.named_parameters():
@@ -198,7 +205,7 @@ def test_real_musa_fused_project_and_output_match_unfused_and_replay_musa_graph(
 
     tokens = 259
     hidden = torch.randn(tokens, cfg.hidden_size, generator=gen, dtype=torch.bfloat16).to("musa")
-    rope = torch.randn(tokens, cfg.head_dim, generator=gen, dtype=torch.float32).to("musa")
+    rope = torch.randn(tokens, rope_dim, generator=gen, dtype=torch.float32).to("musa")
     disp = _make_modality_dispatcher(tokens, num_modality, seed=313, device="musa")
 
     with torch.inference_mode():

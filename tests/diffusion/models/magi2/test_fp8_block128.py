@@ -837,3 +837,169 @@ def test_musa_fused_moe_input_proj_and_shared_expert_overlap(monkeypatch):
         eager_r, eager_sh = layer.run_routed_and_shared(static_r, static_s, static_m, disp, None)
         eager_out = layer.combine_with_shared(eager_r, eager_sh)
         torch.testing.assert_close(g_out, eager_out, rtol=1e-3, atol=1e-3)
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("num_modality", [1, 3])
+def test_fused_fp8_dense_mlp_and_moe_prenorm_cpu_parity(monkeypatch, num_modality: int):
+    from vllm_omni.diffusion.models.magi2.fp8_block128 import (
+        fp8_block128_dense_mlp_grouped,
+        fp8_block128_dense_mlp_single,
+        fp8_block128_moe_norm_input_proj,
+    )
+    from vllm_omni.diffusion.models.magi2.modeling_magi2 import Magi2MLP, Magi2MultiHeadMoELayer
+
+    torch.manual_seed(303 + num_modality)
+    fp8_cfg = Magi2Fp8Block128Config(
+        enabled=True,
+        quantize_moe=True,
+        checkpoint_has_fp8_grouped_linear=True,
+        runtime_fp8_grouped_linear=True,
+    )
+    cfg = _fp8_tiny_preview_config(fp8_cfg)
+    mlp = Magi2MLP(cfg, num_modality=num_modality)
+    for mod in (mlp.up_gate_proj, mlp.down_proj):
+        wq, ws = _quantize_weight_block128(torch.randn(mod.weight.shape, dtype=torch.bfloat16) * 0.25)
+        with torch.no_grad():
+            mod.weight.view(torch.uint8).copy_(wq.view(torch.uint8))
+            mod.weight_scale_inv.copy_(ws)
+    with torch.no_grad():
+        mlp.pre_norm.weight.normal_(0, 0.1)
+
+    modalities = torch.zeros(12, dtype=torch.int32) if num_modality == 1 else torch.tensor([0] * 5 + [1] * 4 + [2] * 3)
+    disp = ModalityDispatcher(modalities, num_modality)
+    hidden = torch.randn(12, cfg.hidden_size, dtype=torch.bfloat16)
+
+    with torch.no_grad():
+        ref_mlp = mlp(hidden, disp)
+        up_u8 = mlp.up_gate_proj.weight.view(torch.uint8).view(
+            num_modality, mlp.up_gate_proj.local_out_features, mlp.up_gate_proj.local_in_features
+        )
+        up_ws = mlp.up_gate_proj.weight_scale_inv.view(
+            num_modality,
+            mlp.up_gate_proj.local_out_features // 128,
+            mlp.up_gate_proj.local_in_features // 128,
+        )
+        down_u8 = mlp.down_proj.weight.view(torch.uint8).view(
+            num_modality, mlp.down_proj.local_out_features, mlp.down_proj.local_in_features
+        )
+        down_ws = mlp.down_proj.weight_scale_inv.view(
+            num_modality,
+            mlp.down_proj.local_out_features // 128,
+            mlp.down_proj.local_in_features // 128,
+        )
+        if num_modality == 1:
+            act_mlp = fp8_block128_dense_mlp_single(
+                hidden,
+                mlp.pre_norm.weight,
+                up_u8[0].view(torch.float8_e4m3fn),
+                up_ws[0],
+                down_u8[0].view(torch.float8_e4m3fn),
+                down_ws[0],
+                eps=mlp.pre_norm.eps,
+            )
+        else:
+            act_mlp = fp8_block128_dense_mlp_grouped(
+                hidden,
+                mlp.pre_norm.weight,
+                disp.permuted_modality_mapping,
+                disp.group_size,
+                up_u8.view(torch.float8_e4m3fn),
+                up_ws,
+                down_u8.view(torch.float8_e4m3fn),
+                down_ws,
+                num_modality=num_modality,
+                eps=mlp.pre_norm.eps,
+            )
+    torch.testing.assert_close(act_mlp, ref_mlp, rtol=0, atol=0)
+
+    if num_modality == 3:
+        moe_layer = Magi2MultiHeadMoELayer(cfg)
+        for mod in (moe_layer.split_linear, moe_layer.shared_expert_fc1, moe_layer.modality_specific_shared_expert_fc1):
+            wq, ws = _quantize_weight_block128(torch.randn(mod.weight.shape, dtype=torch.bfloat16) * 0.25)
+            with torch.no_grad():
+                mod.weight.view(torch.uint8).copy_(wq.view(torch.uint8))
+                mod.weight_scale_inv.copy_(ws)
+        with torch.no_grad():
+            moe_layer.pre_norm.weight.normal_(0, 0.1)
+            ref_r, ref_s, ref_m = moe_layer.route_input_and_shared_fc1(hidden, disp)
+            mod_l = moe_layer.modality_specific_shared_expert_fc1
+            mod_u8 = mod_l.weight.view(torch.uint8).view(3, mod_l.local_out_features, mod_l.local_in_features)
+            mod_ws = mod_l.weight_scale_inv.view(3, mod_l.local_out_features // 128, mod_l.local_in_features // 128)
+            act_r, act_s, act_m = fp8_block128_moe_norm_input_proj(
+                hidden,
+                moe_layer.pre_norm.weight,
+                disp.permuted_modality_mapping,
+                moe_layer.split_linear.weight,
+                moe_layer.split_linear.weight_scale_inv,
+                moe_layer.shared_expert_fc1.weight,
+                moe_layer.shared_expert_fc1.weight_scale_inv,
+                mod_u8.view(torch.float8_e4m3fn),
+                mod_ws,
+                disp.group_size,
+                num_modality=3,
+                eps=moe_layer.pre_norm.eps,
+            )
+        torch.testing.assert_close(act_r, ref_r, rtol=0, atol=0)
+        torch.testing.assert_close(act_s, ref_s, rtol=0, atol=0)
+        torch.testing.assert_close(act_m, ref_m, rtol=0, atol=0)
+
+
+def test_musa_fused_dense_mlp_and_moe_prenorm_parity(monkeypatch):
+    device = _accelerator_device()
+    if device is None or device.type != "musa":
+        pytest.skip("requires MUSA accelerator")
+
+    from vllm_omni.diffusion.models.magi2.modeling_magi2 import Magi2MLP, Magi2MultiHeadMoELayer
+
+    torch.manual_seed(404)
+    fp8_cfg = Magi2Fp8Block128Config(
+        enabled=True,
+        quantize_moe=True,
+        checkpoint_has_fp8_grouped_linear=True,
+        runtime_fp8_grouped_linear=True,
+    )
+    cfg = _fp8_tiny_preview_config(fp8_cfg)
+    for num_mod in (1, 3):
+        mlp = Magi2MLP(cfg, num_modality=num_mod)
+        for mod in (mlp.up_gate_proj, mlp.down_proj):
+            wq, ws = _quantize_weight_block128(torch.randn(mod.weight.shape, dtype=torch.bfloat16) * 0.25)
+            with torch.no_grad():
+                mod.weight.view(torch.uint8).copy_(wq.view(torch.uint8))
+                mod.weight_scale_inv.copy_(ws)
+        with torch.no_grad():
+            mlp.pre_norm.weight.normal_(0, 0.1)
+        mlp = mlp.to(device)
+        mods = (
+            torch.zeros(48, device=device, dtype=torch.int32)
+            if num_mod == 1
+            else torch.tensor([0] * 24 + [1] * 12 + [2] * 12, device=device, dtype=torch.int32)
+        )
+        disp = ModalityDispatcher(mods, num_mod)
+        hidden = torch.randn(48, cfg.hidden_size, device=device, dtype=torch.bfloat16)
+        with torch.inference_mode():
+            monkeypatch.setenv("MAGI2_FUSED_DENSE_MLP", "0")
+            ref_out = mlp(hidden, disp)
+            monkeypatch.setenv("MAGI2_FUSED_DENSE_MLP", "1")
+            act_out = mlp(hidden, disp)
+        assert _rel_l1(act_out, ref_out) < 0.015
+
+    moe_layer = Magi2MultiHeadMoELayer(cfg)
+    for mod in (moe_layer.split_linear, moe_layer.shared_expert_fc1, moe_layer.modality_specific_shared_expert_fc1):
+        wq, ws = _quantize_weight_block128(torch.randn(mod.weight.shape, dtype=torch.bfloat16) * 0.25)
+        with torch.no_grad():
+            mod.weight.view(torch.uint8).copy_(wq.view(torch.uint8))
+            mod.weight_scale_inv.copy_(ws)
+    with torch.no_grad():
+        moe_layer.pre_norm.weight.normal_(0, 0.1)
+    moe_layer = moe_layer.to(device)
+    disp3 = ModalityDispatcher(torch.tensor([0] * 24 + [1] * 12 + [2] * 12, device=device, dtype=torch.int32), 3)
+    hidden3 = torch.randn(48, cfg.hidden_size, device=device, dtype=torch.bfloat16)
+    with torch.inference_mode():
+        monkeypatch.setenv("MAGI2_FUSED_MOE_PRENORM_QUANT", "0")
+        ref_r, ref_s, ref_m = moe_layer.route_input_and_shared_fc1(hidden3, disp3)
+        monkeypatch.setenv("MAGI2_FUSED_MOE_PRENORM_QUANT", "1")
+        act_r, act_s, act_m = moe_layer.route_input_and_shared_fc1(hidden3, disp3)
+    assert _rel_l1(act_r, ref_r) < 0.01
+    assert _rel_l1(act_s, ref_s) < 0.01
+    assert _rel_l1(act_m, ref_m) < 0.01

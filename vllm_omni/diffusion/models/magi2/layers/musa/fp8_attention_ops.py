@@ -155,6 +155,8 @@ class Fp8UlyssesBlockPlan:
     straddled_tok_starts: torch.Tensor
     straddled_tok_ends: torch.Tensor
     token_subblock_id: torch.Tensor
+    token_block_id: torch.Tensor
+    block_is_straddled: torch.Tensor
 
 
 _PLAN_CACHE: OrderedDict[tuple[Any, ...], Fp8UlyssesBlockPlan] = OrderedDict()
@@ -277,6 +279,8 @@ def get_fp8_ulysses_block_plan(
         straddled_tok_starts=torch.tensor(strad_t0, dtype=torch.int32, device=device),
         straddled_tok_ends=torch.tensor(strad_t1, dtype=torch.int32, device=device),
         token_subblock_id=torch.tensor(tok_to_sub, dtype=torch.int32, device=device),
+        token_block_id=torch.tensor(tok_to_blk, dtype=torch.int32, device=device),
+        block_is_straddled=torch.tensor([1 if c > 1 else 0 for c in block_num_subs], dtype=torch.int8, device=device),
     )
     _PLAN_CACHE[key] = plan
     while len(_PLAN_CACHE) > _MAX_PLAN_CACHE:
@@ -303,6 +307,7 @@ if HAS_TRITON:
         HQ_LOCAL: tl.constexpr,
         HKV_LOCAL: tl.constexpr,
         MULTI_MOD: tl.constexpr,
+        ROPE_HALF: tl.constexpr,
         BLOCK_T: tl.constexpr,
     ):
         pid_b = tl.program_id(0)
@@ -332,39 +337,80 @@ if HAS_TRITON:
 
         half_cols = tl.arange(0, 64)
         base_in = qkv_ptr + src_tok[:, None] * stride_qkv_t + (col_head_off * 128)
-        x1 = tl.load(base_in + half_cols[None, :], mask=t_mask[:, None], other=0.0).to(tl.float32)
-        x2 = tl.load(base_in + 64 + half_cols[None, :], mask=t_mask[:, None], other=0.0).to(tl.float32)
-
         if pid_wh < (HQ_LOCAL + HKV_LOCAL):
-            ss = tl.sum(x1 * x1 + x2 * x2, axis=1)
+            x_lo = tl.load(base_in + half_cols[None, :], mask=t_mask[:, None], other=0.0).to(tl.float32)
+            x_hi = tl.load(base_in + 64 + half_cols[None, :], mask=t_mask[:, None], other=0.0).to(tl.float32)
+            ss = tl.sum(x_lo * x_lo + x_hi * x_hi, axis=1)
             inv_rms = tl.rsqrt(ss * (1.0 / 128.0) + eps)
             w_ptr = q_norm_w_ptr if pid_wh < HQ_LOCAL else k_norm_w_ptr
             if MULTI_MOD:
                 mod = tl.load(perm_mod_ptr + src_tok, mask=t_mask, other=0).to(tl.int64)
-                w1 = tl.load(w_ptr + mod[:, None] * 128 + half_cols[None, :], mask=t_mask[:, None], other=0.0).to(
+                w_lo = tl.load(w_ptr + mod[:, None] * 128 + half_cols[None, :], mask=t_mask[:, None], other=0.0).to(
                     tl.float32
                 )
-                w2 = tl.load(w_ptr + mod[:, None] * 128 + 64 + half_cols[None, :], mask=t_mask[:, None], other=0.0).to(
-                    tl.float32
+                w_hi = tl.load(
+                    w_ptr + mod[:, None] * 128 + 64 + half_cols[None, :], mask=t_mask[:, None], other=0.0
+                ).to(tl.float32)
+            else:
+                w_lo = tl.load(w_ptr + half_cols).to(tl.float32)[None, :]
+                w_hi = tl.load(w_ptr + 64 + half_cols).to(tl.float32)[None, :]
+            x_lo = x_lo * inv_rms[:, None] * (w_lo + 1.0)
+            x_hi = x_hi * inv_rms[:, None] * (w_hi + 1.0)
+
+            out_row = (pid_r.to(tl.int64) * num_tokens + tok_u.to(tl.int64)) * FUSED_LOCAL + pid_wh.to(tl.int64)
+            base_out = packed_out_ptr + out_row[:, None] * 128
+            if ROPE_HALF == 64:
+                rope_base = rope_ptr + tok_u[:, None].to(tl.int64) * stride_rope_t
+                sin = tl.load(rope_base + half_cols[None, :], mask=t_mask[:, None], other=0.0).to(tl.float32)
+                cos = tl.load(rope_base + 64 + half_cols[None, :], mask=t_mask[:, None], other=1.0).to(tl.float32)
+                r1 = x_lo * cos - x_hi * sin
+                r2 = x_hi * cos + x_lo * sin
+                tl.store(base_out + half_cols[None, :], r1.to(packed_out_ptr.dtype.element_ty), mask=t_mask[:, None])
+                tl.store(
+                    base_out + 64 + half_cols[None, :], r2.to(packed_out_ptr.dtype.element_ty), mask=t_mask[:, None]
+                )
+            elif ROPE_HALF == 0:
+                tl.store(base_out + half_cols[None, :], x_lo.to(packed_out_ptr.dtype.element_ty), mask=t_mask[:, None])
+                tl.store(
+                    base_out + 64 + half_cols[None, :], x_hi.to(packed_out_ptr.dtype.element_ty), mask=t_mask[:, None]
                 )
             else:
-                w1 = tl.load(w_ptr + half_cols).to(tl.float32)[None, :]
-                w2 = tl.load(w_ptr + 64 + half_cols).to(tl.float32)[None, :]
-            x1 = x1 * inv_rms[:, None] * (w1 + 1.0)
-            x2 = x2 * inv_rms[:, None] * (w2 + 1.0)
-
-            rope_base = rope_ptr + tok_u[:, None].to(tl.int64) * stride_rope_t
-            sin = tl.load(rope_base + half_cols[None, :], mask=t_mask[:, None], other=0.0).to(tl.float32)
-            cos = tl.load(rope_base + 64 + half_cols[None, :], mask=t_mask[:, None], other=1.0).to(tl.float32)
-            r1 = x1 * cos - x2 * sin
-            r2 = x2 * cos + x1 * sin
-            x1 = r1
-            x2 = r2
-
-        out_row = (pid_r.to(tl.int64) * num_tokens + tok_u.to(tl.int64)) * FUSED_LOCAL + pid_wh.to(tl.int64)
-        base_out = packed_out_ptr + out_row[:, None] * 128
-        tl.store(base_out + half_cols[None, :], x1.to(packed_out_ptr.dtype.element_ty), mask=t_mask[:, None])
-        tl.store(base_out + 64 + half_cols[None, :], x2.to(packed_out_ptr.dtype.element_ty), mask=t_mask[:, None])
+                # General partial NeoX RoPE (e.g. MAGI-2 3D axial RoPE with rotary_dim=96, ROPE_HALF=48):
+                # first store normalized passthrough channels, then overwrite [0:ROPE_HALF] and [ROPE_HALF:2*ROPE_HALF].
+                tl.store(base_out + half_cols[None, :], x_lo.to(packed_out_ptr.dtype.element_ty), mask=t_mask[:, None])
+                tl.store(
+                    base_out + 64 + half_cols[None, :], x_hi.to(packed_out_ptr.dtype.element_ty), mask=t_mask[:, None]
+                )
+                r_mask = half_cols < ROPE_HALF
+                rm_2d = t_mask[:, None] & r_mask[None, :]
+                # Gather normalized x1 = x[0:ROPE_HALF] and x2 = x[ROPE_HALF:2*ROPE_HALF] without HBM re-read
+                x1 = x_lo
+                c2_idx = ROPE_HALF + half_cols
+                in_lo = c2_idx < 64
+                # Use base_out (just written in L1) or reload from base_in + re-normalize: re-normalizing from base_in
+                # keeps exact FP32 precision prior to BF16 rounding!
+                raw2 = tl.load(base_in + c2_idx[None, :], mask=rm_2d, other=0.0).to(tl.float32)
+                if MULTI_MOD:
+                    mod = tl.load(perm_mod_ptr + src_tok, mask=t_mask, other=0).to(tl.int64)
+                    rw2 = tl.load(w_ptr + mod[:, None] * 128 + c2_idx[None, :], mask=rm_2d, other=0.0).to(tl.float32)
+                else:
+                    rw2 = tl.load(w_ptr + c2_idx, mask=r_mask, other=0.0).to(tl.float32)[None, :]
+                _ = in_lo
+                x2 = raw2 * inv_rms[:, None] * (rw2 + 1.0)
+                rope_base = rope_ptr + tok_u[:, None].to(tl.int64) * stride_rope_t
+                sin = tl.load(rope_base + half_cols[None, :], mask=rm_2d, other=0.0).to(tl.float32)
+                cos = tl.load(rope_base + ROPE_HALF + half_cols[None, :], mask=rm_2d, other=1.0).to(tl.float32)
+                r1 = x1 * cos - x2 * sin
+                r2 = x2 * cos + x1 * sin
+                tl.store(base_out + half_cols[None, :], r1.to(packed_out_ptr.dtype.element_ty), mask=rm_2d)
+                tl.store(base_out + c2_idx[None, :], r2.to(packed_out_ptr.dtype.element_ty), mask=rm_2d)
+        else:
+            v_lo = tl.load(base_in + half_cols[None, :], mask=t_mask[:, None], other=0.0)
+            v_hi = tl.load(base_in + 64 + half_cols[None, :], mask=t_mask[:, None], other=0.0)
+            out_row = (pid_r.to(tl.int64) * num_tokens + tok_u.to(tl.int64)) * FUSED_LOCAL + pid_wh.to(tl.int64)
+            base_out = packed_out_ptr + out_row[:, None] * 128
+            tl.store(base_out + half_cols[None, :], v_lo.to(packed_out_ptr.dtype.element_ty), mask=t_mask[:, None])
+            tl.store(base_out + 64 + half_cols[None, :], v_hi.to(packed_out_ptr.dtype.element_ty), mask=t_mask[:, None])
 
     @triton.jit
     def _pack_ulysses_bf16_to_fp8_subblocks_kernel(  # noqa: N803
@@ -522,6 +568,68 @@ if HAS_TRITON:
             tl.store(row_base, rescaled, mask=m[:, None])
 
     @triton.jit
+    def _unpack_and_rescale_fp8_qkv_kernel(  # noqa: N803
+        recv_fp8_ptr,
+        recv_scales_ptr,
+        q_scale_ptr,
+        k_scale_ptr,
+        v_scale_ptr,
+        tok_blk_id_ptr,
+        tok_sub_id_ptr,
+        blk_is_strad_ptr,
+        q_out_ptr,
+        k_out_ptr,
+        v_out_ptr,
+        total_tokens,
+        HQ_LOCAL: tl.constexpr,
+        HKV_LOCAL: tl.constexpr,
+        BLOCK_T: tl.constexpr,
+    ):
+        pid_t = tl.program_id(0)
+        pid_wh = tl.program_id(1)
+        FUSED_LOCAL: tl.constexpr = HQ_LOCAL + 2 * HKV_LOCAL
+
+        toks = pid_t * BLOCK_T + tl.arange(0, BLOCK_T).to(tl.int64)
+        t_mask = toks < total_tokens
+        cols = tl.arange(0, 128)
+
+        in_ptrs = recv_fp8_ptr + (toks * FUSED_LOCAL + pid_wh)[:, None] * 128 + cols[None, :]
+        raw = tl.load(in_ptrs, mask=t_mask[:, None], other=0.0)
+
+        b_id = tl.load(tok_blk_id_ptr + toks, mask=t_mask, other=0).to(tl.int64)
+        is_strad = tl.load(blk_is_strad_ptr + b_id, mask=t_mask, other=0) != 0
+
+        if tl.max(is_strad.to(tl.int32), axis=0) != 0:
+            sub_id = tl.load(tok_sub_id_ptr + toks, mask=t_mask, other=0).to(tl.int64)
+            sub_sc = tl.load(recv_scales_ptr + sub_id * FUSED_LOCAL + pid_wh, mask=t_mask, other=1.0)
+            if pid_wh < HQ_LOCAL:
+                max_sc = tl.load(q_scale_ptr + b_id * HQ_LOCAL + pid_wh, mask=t_mask, other=1.0)
+            elif pid_wh < (HQ_LOCAL + HKV_LOCAL):
+                max_sc = tl.load(k_scale_ptr + b_id * HKV_LOCAL + (pid_wh - HQ_LOCAL), mask=t_mask, other=1.0)
+            else:
+                max_sc = tl.load(
+                    v_scale_ptr + b_id * HKV_LOCAL + (pid_wh - HQ_LOCAL - HKV_LOCAL), mask=t_mask, other=1.0
+                )
+            ratio = tl.where(is_strad, sub_sc / max_sc, 1.0)
+            vals = raw.to(tl.float32) * ratio[:, None]
+            rescaled = tl.minimum(tl.maximum(vals, -448.0), 448.0).to(q_out_ptr.dtype.element_ty)
+            out_vals = tl.where(is_strad[:, None], rescaled, raw)
+        else:
+            out_vals = raw
+
+        if pid_wh < HQ_LOCAL:
+            out_ptrs = q_out_ptr + (toks * HQ_LOCAL + pid_wh)[:, None] * 128 + cols[None, :]
+            tl.store(out_ptrs, out_vals, mask=t_mask[:, None])
+        elif pid_wh < (HQ_LOCAL + HKV_LOCAL):
+            kh = pid_wh - HQ_LOCAL
+            out_ptrs = k_out_ptr + (toks * HKV_LOCAL + kh)[:, None] * 128 + cols[None, :]
+            tl.store(out_ptrs, out_vals, mask=t_mask[:, None])
+        else:
+            vh = pid_wh - HQ_LOCAL - HKV_LOCAL
+            out_ptrs = v_out_ptr + (toks * HKV_LOCAL + vh)[:, None] * 128 + cols[None, :]
+            tl.store(out_ptrs, out_vals, mask=t_mask[:, None])
+
+    @triton.jit
     def _permute_gate_and_fp8_group128_quant_kernel(  # noqa: N803
         attn_ptr,
         gates_ptr,
@@ -611,13 +719,15 @@ def _qkv_norm_rope_ulysses_pack_impl(
     if tokens == 0:
         return torch.empty((world_size, 0, fused_local, 128), dtype=out_dtype, device=qkv.device)
 
+    rope_dim = int(rope.shape[-1])
     if (
         HAS_TRITON
         and current_omni_platform.is_musa()
         and qkv.device.type == "musa"
         and qkv.stride(-1) == 1
         and rope.stride(-1) == 1
-        and rope.shape[-1] == 128
+        and 0 <= rope_dim <= 128
+        and rope_dim % 2 == 0
     ):
         q_w = q_norm_w if q_norm_w.is_contiguous() else q_norm_w.contiguous()
         k_w = k_norm_w if k_norm_w.is_contiguous() else k_norm_w.contiguous()
@@ -645,6 +755,7 @@ def _qkv_norm_rope_ulysses_pack_impl(
             HQ_LOCAL=hq_local,
             HKV_LOCAL=hkv_local,
             MULTI_MOD=(num_modality > 1),
+            ROPE_HALF=rope_dim // 2,
             BLOCK_T=block_t,
             num_warps=4,
         )
@@ -1032,29 +1143,29 @@ def ulysses_fp8_sage_attention_with_sink(
             num_warps=1,
         )
 
-    num_straddled = int(plan.straddled_block_ids.numel())
-    if num_straddled > 0:
-        _rescale_straddled_fp8_blocks_kernel[(num_straddled, fused_local)](
+    q_fp8 = empty_fp8_like_shape((total_tokens, hq_local, 128), device=q.device)
+    k_fp8 = empty_fp8_like_shape((total_tokens, hkv_local, 128), device=q.device)
+    v_fp8 = empty_fp8_like_shape((total_tokens, hkv_local, 128), device=q.device)
+    if total_tokens > 0:
+        block_t_unpack = 32
+        _unpack_and_rescale_fp8_qkv_kernel[(triton.cdiv(total_tokens, block_t_unpack), fused_local)](
             recv_fp8,
             recv_scales,
             q_scale,
             k_scale,
             v_scale,
-            plan.straddled_block_ids,
-            plan.straddled_tok_starts,
-            plan.straddled_tok_ends,
+            plan.token_block_id,
             plan.token_subblock_id,
+            plan.block_is_straddled,
+            q_fp8,
+            k_fp8,
+            v_fp8,
+            total_tokens,
             HQ_LOCAL=hq_local,
             HKV_LOCAL=hkv_local,
-            CHUNK_T=32,
+            BLOCK_T=block_t_unpack,
             num_warps=4,
         )
-
-    # Split into contiguous [total_tokens, H_local, 128] FP8 tensors via uint8 byte copy
-    recv_u8 = recv_fp8.view(torch.uint8)
-    q_fp8 = recv_u8[:, :hq_local].contiguous().view(torch.float8_e4m3fn)
-    k_fp8 = recv_u8[:, hq_local : hq_local + hkv_local].contiguous().view(torch.float8_e4m3fn)
-    v_fp8 = recv_u8[:, hq_local + hkv_local :].contiguous().view(torch.float8_e4m3fn)
 
     cu_q_i32 = (
         cu_seqlens_q
