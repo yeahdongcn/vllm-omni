@@ -27,6 +27,15 @@ from vllm.triton_utils import HAS_TRITON, tl, triton
 
 from vllm_omni.platforms import current_omni_platform
 
+from .tilelang_kernels import (
+    try_tl_interleaved_swiglu7_and_fp8_128,
+    try_tl_moe_assign_ranks,
+    try_tl_moe_unpermute_weighted_sum,
+    try_tl_multimodal_rmsnorm_and_fp8_128,
+    try_tl_quant_and_pack_fp8_ep_send,
+    try_tl_route_topk_token_major_fused,
+)
+
 try:
     from magi_compiler.api import magi_register_custom_op as _magi_register_custom_op
 except Exception:
@@ -382,32 +391,42 @@ def quant_and_pack_fp8_ep_send(
         part_tokens = num_tokens if (not can_pre_permute or replicas == 1) else int(local_parts[0])  # type: ignore[index]
         out_q = send_2d[:, :d_head].view(torch.float8_e4m3fn)
         out_s = send_2d[:, d_head:].view(torch.float32)
-        groups_pad = max(1, triton.next_power_of_2(scale_groups))
-        pad_words_pow2 = max(1, triton.next_power_of_2(max(1, scale_words_aligned - scale_groups)))
-        block_t = 8 if d_head <= 256 else (4 if d_head <= 512 else 1)
-        num_warps = 8 if (block_t * groups_pad * 128) >= 1024 else 4
-        _quant_and_pack_fp8_ep_send_kernel[(triton.cdiv(num_tokens, block_t), num_heads)](
+        if not try_tl_quant_and_pack_fp8_ep_send(
             x_heads,
             out_q,
             out_s,
-            num_tokens,
-            part_tokens,
-            x_heads.stride(0),
-            x_heads.stride(1),
-            out_q.stride(0),
-            out_s.stride(0),
-            float(eps),
-            BLOCK_T=block_t,
-            TOTAL_HEADS=total_heads,
-            SHARDS=shards if can_pre_permute else 1,
-            LOCAL_HEADS=local_heads,
-            PRE_PERM=can_pre_permute,
-            NUM_GROUPS=scale_groups,
-            GROUPS_PAD=groups_pad,
-            SCALE_WORDS_ALIGNED=scale_words_aligned,
-            PAD_WORDS_POW2=pad_words_pow2,
-            num_warps=num_warps,
-        )
+            total_heads=total_heads,
+            shards=shards,
+            can_pre_permute=can_pre_permute,
+            part_tokens=part_tokens,
+            eps=float(eps),
+        ):
+            groups_pad = max(1, triton.next_power_of_2(scale_groups))
+            pad_words_pow2 = max(1, triton.next_power_of_2(max(1, scale_words_aligned - scale_groups)))
+            block_t = 8 if d_head <= 256 else (4 if d_head <= 512 else 1)
+            num_warps = 8 if (block_t * groups_pad * 128) >= 1024 else 4
+            _quant_and_pack_fp8_ep_send_kernel[(triton.cdiv(num_tokens, block_t), num_heads)](
+                x_heads,
+                out_q,
+                out_s,
+                num_tokens,
+                part_tokens,
+                x_heads.stride(0),
+                x_heads.stride(1),
+                out_q.stride(0),
+                out_s.stride(0),
+                float(eps),
+                BLOCK_T=block_t,
+                TOTAL_HEADS=total_heads,
+                SHARDS=shards if can_pre_permute else 1,
+                LOCAL_HEADS=local_heads,
+                PRE_PERM=can_pre_permute,
+                NUM_GROUPS=scale_groups,
+                GROUPS_PAD=groups_pad,
+                SCALE_WORDS_ALIGNED=scale_words_aligned,
+                PAD_WORDS_POW2=pad_words_pow2,
+                num_warps=num_warps,
+            )
         return send_2d.view(num_tokens, total_heads, packed_dim), can_pre_permute
 
     x_padded = (
@@ -757,9 +776,11 @@ def interleaved_swiglu7_and_fp8_128(x_2d: torch.Tensor) -> tuple[torch.Tensor, t
         and x_2d.device.type == "musa"
         and x_2d.dtype in (torch.bfloat16, torch.float16, torch.float32)
     ):
-        x_contig = x_2d if x_2d.is_contiguous() else x_2d.contiguous()
         out_q = torch.empty((m, half_n), dtype=torch.float8_e4m3fn, device=x_2d.device)
         out_s = torch.empty((m, half_n // FP8_BLOCK_SIZE), dtype=torch.float32, device=x_2d.device)
+        if try_tl_interleaved_swiglu7_and_fp8_128(x_2d, out_q, out_s):
+            return out_q, out_s
+        x_contig = x_2d if x_2d.is_contiguous() else x_2d.contiguous()
         use_i32_index = (m * width) < (1 << 31)
         _interleaved_swiglu7_and_fp8_group128_quant_kernel[(triton.cdiv(m, 4), half_n // FP8_BLOCK_SIZE)](
             x_contig,
@@ -1060,6 +1081,16 @@ def multimodal_rmsnorm_and_fp8_128(
         )
         out_q = empty_fp8_like_shape((m, h), device=x_2d.device)
         out_s = torch.empty((m, num_groups), dtype=torch.float32, device=x_2d.device)
+        if try_tl_multimodal_rmsnorm_and_fp8_128(
+            x_2d,
+            w_c,
+            pm_c,
+            out_q,
+            out_s,
+            num_modality=num_modality,
+            eps=float(eps),
+        ):
+            return out_q, out_s
         groups_pad = max(1, triton.next_power_of_2(num_groups))
         num_warps = 8 if groups_pad >= 16 else 4
         _multimodal_rmsnorm_and_fp8_group128_quant_kernel[(m,)](
@@ -2043,6 +2074,18 @@ def route_topk_token_major_fused(
     weights = torch.empty((num_tokens * heads, top_k), device=router_logits.device, dtype=torch.float32)
     route_ids = torch.empty((num_tokens * heads, top_k), device=router_logits.device, dtype=torch.int32)
     fuse_counts = hist_buf is not None
+    if try_tl_route_topk_token_major_fused(
+        router_logits,
+        top_k,
+        dense_bias=dense_bias,
+        weights_out=weights,
+        route_ids_out=route_ids,
+        hist_buf=hist_buf,
+        route_norm=route_norm,
+        norm_eps=float(norm_eps),
+        route_scale=float(route_scale),
+    ):
+        return weights, route_ids
     _routing_topk_token_major_kernel[(heads * tiles_per_head,)](
         router_logits,
         dense_bias if dense_bias is not None else router_logits,
@@ -2376,17 +2419,25 @@ def fp8_mubin_moe_forward(
 
     sorted_src_row = torch.empty((num_routes,), device=device, dtype=torch.int32)
     inv_perm = torch.empty((num_routes,), device=device, dtype=torch.int32)
-    _moe_assign_ranks_kernel[(triton.cdiv(num_routes, 256),)](
+    if not try_tl_moe_assign_ranks(
         route_ids,
         cursor_buf,
         sorted_src_row,
         inv_perm,
-        num_routes,
+        num_experts=num_experts,
         top_k=top_k,
-        BLOCK=256,
-        wstride=ROUTING_PAD,
-        num_warps=4,
-    )
+    ):
+        _moe_assign_ranks_kernel[(triton.cdiv(num_routes, 256),)](
+            route_ids,
+            cursor_buf,
+            sorted_src_row,
+            inv_perm,
+            num_routes,
+            top_k=top_k,
+            BLOCK=256,
+            wstride=ROUTING_PAD,
+            num_warps=4,
+        )
 
     block_d = 256 if (hidden_size % 256 == 0) else 128
     d_tiles = hidden_size // block_d
@@ -2470,18 +2521,24 @@ def fp8_mubin_moe_forward(
     )
 
     out_flat = torch.empty((m_rows, hidden_size), device=device, dtype=resolved_out_dtype)
-    _moe_unpermute_weighted_sum_kernel[(triton.cdiv(m_rows, 8), d_tiles)](
+    if not try_tl_moe_unpermute_weighted_sum(
         mm2_out,
         inv_perm,
         route_weights,
         out_flat,
-        m_rows,
-        top_k=top_k,
-        D=hidden_size,
-        BLOCK_D=block_d,
-        ROWS_PER_CTA=8,
-        num_warps=4,
-    )
+    ):
+        _moe_unpermute_weighted_sum_kernel[(triton.cdiv(m_rows, 8), d_tiles)](
+            mm2_out,
+            inv_perm,
+            route_weights,
+            out_flat,
+            m_rows,
+            top_k=top_k,
+            D=hidden_size,
+            BLOCK_D=block_d,
+            ROWS_PER_CTA=8,
+            num_warps=4,
+        )
     return out_flat.view(num_tokens, num_heads, hidden_size)
 
 

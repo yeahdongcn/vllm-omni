@@ -33,6 +33,7 @@ from ...fp8_block128 import (
 )
 from ...parallel import HeadParallelLayout, Magi2ParallelGroup, ep_dispatch, ep_undispatch, replica_token_counts
 from ...router_fp16x2 import router_logits_from_fp8_fp16x2
+from ...tilelang_kernels import prewarm_magi2_tilelang_kernels
 from ..native.mh_moe import Magi2MultiHeadMoE as NativeMagi2MultiHeadMoE
 from ..native.mh_moe import (
     Magi2MultiHeadMoEConfig,
@@ -585,6 +586,16 @@ class BF16Magi2MultiHeadMoE(NativeMagi2MultiHeadMoE):
         if device.type == "musa":
             self._router_gate()
             self._get_fp8_mubin_buffers(device)
+            prewarm_magi2_tilelang_kernels(
+                device=device,
+                hidden_size=self.num_heads * self.d_head,
+                moe_total_heads=self.padded_num_heads,
+                moe_local_heads=self.local_num_heads,
+                moe_head_dim=self.d_head,
+                moe_experts_per_head=self.num_experts,
+                moe_top_k=self.top_k,
+                moe_ep_shards=max(self.ep_group.world_size, 1),
+            )
 
     def _get_fp8_mubin_buffers(
         self, device: torch.device

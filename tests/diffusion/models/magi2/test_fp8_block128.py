@@ -1206,6 +1206,106 @@ def test_musa_fused_topk_count_and_fp8_router_parity(monkeypatch):
     assert torch.equal(hist_buf[::ROUTING_PAD], ref_counts)
 
 
+def test_musa_tilelang_vs_triton_parity_and_musa_graph(monkeypatch):
+    device = _accelerator_device()
+    if device is None or device.type != "musa":
+        pytest.skip("requires MUSA accelerator")
+    pytest.importorskip("tilelang")
+
+    from vllm_omni.diffusion.models.magi2.fp8_block128 import (
+        ROUTING_PAD,
+        interleaved_swiglu7_and_fp8_128,
+        multimodal_rmsnorm_and_fp8_128,
+        quant_and_pack_fp8_ep_send,
+        route_topk_token_major_fused,
+    )
+    from vllm_omni.diffusion.models.magi2.layers.musa import fp8_attention_ops as fp8_attn
+    from vllm_omni.diffusion.models.magi2.tilelang_kernels import is_magi2_tilelang_enabled
+
+    monkeypatch.setenv("MAGI2_TILELANG_KERNELS", "1")
+    assert is_magi2_tilelang_enabled(device)
+    torch.manual_seed(2027)
+
+    # 1. Bit-exact Top-K IDs + histogram counts between TileLang and Triton
+    logits = torch.randn(3, 193, 256, device=device, dtype=torch.float32)
+    bias = torch.randn(3, 256, device=device, dtype=torch.float32) * 0.03
+    hist_tr = torch.zeros((3 * 256 * ROUTING_PAD,), device=device, dtype=torch.int32)
+    hist_tl = torch.zeros_like(hist_tr)
+
+    monkeypatch.setenv("MAGI2_TILELANG_KERNELS", "0")
+    w_tr, ids_tr = route_topk_token_major_fused(
+        logits, 6, expert_bias=bias, route_norm=True, route_scale=4.9, hist_buf=hist_tr
+    )
+    monkeypatch.setenv("MAGI2_TILELANG_KERNELS", "1")
+    w_tl, ids_tl = route_topk_token_major_fused(
+        logits, 6, expert_bias=bias, route_norm=True, route_scale=4.9, hist_buf=hist_tl
+    )
+    assert torch.equal(ids_tl, ids_tr)
+    assert torch.equal(hist_tl[::ROUTING_PAD], hist_tr[::ROUTING_PAD])
+    torch.testing.assert_close(w_tl, w_tr, rtol=1e-5, atol=1e-6)
+
+    # 2. Interleaved SwiGLU7 + FP8, Multimodal RMSNorm + FP8, and Head-EP send pack
+    x_sw = torch.randn(193, 2560, device=device, dtype=torch.bfloat16)
+    x_nm = torch.randn(193, 3072, device=device, dtype=torch.bfloat16)
+    nw_f32 = torch.randn(3 * 3072, device=device, dtype=torch.float32) * 0.1
+    pm_i64 = torch.randint(0, 3, (193,), device=device, dtype=torch.int64)
+    x_ep = torch.randn(96, 12, 256, device=device, dtype=torch.bfloat16)
+
+    monkeypatch.setenv("MAGI2_TILELANG_KERNELS", "0")
+    q_sw_tr, s_sw_tr = interleaved_swiglu7_and_fp8_128(x_sw)
+    q_nm_tr, s_nm_tr = multimodal_rmsnorm_and_fp8_128(x_nm, nw_f32, pm_i64, num_modality=3)
+    ep_tr, perm_tr = quant_and_pack_fp8_ep_send(x_ep, shards=4, replicas=2, local_parts=(48, 48))
+
+    monkeypatch.setenv("MAGI2_TILELANG_KERNELS", "1")
+    q_sw_tl, s_sw_tl = interleaved_swiglu7_and_fp8_128(x_sw)
+    q_nm_tl, s_nm_tl = multimodal_rmsnorm_and_fp8_128(x_nm, nw_f32, pm_i64, num_modality=3)
+    ep_tl, perm_tl = quant_and_pack_fp8_ep_send(x_ep, shards=4, replicas=2, local_parts=(48, 48))
+
+    assert perm_tl == perm_tr
+    torch.testing.assert_close(s_sw_tl, s_sw_tr, rtol=1e-5, atol=1e-6)
+    sw_delta = (q_sw_tl.view(torch.uint8).to(torch.int32) - q_sw_tr.view(torch.uint8).to(torch.int32)).abs()
+    assert sw_delta.max().item() <= 1
+    assert (sw_delta == 0).float().mean().item() > 0.998
+
+    torch.testing.assert_close(s_nm_tl, s_nm_tr, rtol=1e-5, atol=1e-6)
+    nm_delta = (q_nm_tl.view(torch.uint8).to(torch.int32) - q_nm_tr.view(torch.uint8).to(torch.int32)).abs()
+    assert nm_delta.max().item() <= 1
+    assert (nm_delta == 0).float().mean().item() > 0.998
+
+    assert torch.equal(ep_tl, ep_tr)
+
+    # 3. Ulysses sub-block FP8 packer parity + MUSAGraph capture/replay
+    q_4d = torch.randn(193, 8, 3, 128, device=device, dtype=torch.bfloat16)
+    k_4d = torch.randn(193, 8, 3, 128, device=device, dtype=torch.bfloat16)
+    v_4d = torch.randn(193, 8, 3, 128, device=device, dtype=torch.bfloat16)
+    starts = torch.tensor([0, 128], device=device, dtype=torch.int32)
+    lens = torch.tensor([128, 65], device=device, dtype=torch.int32)
+    send_q_tl = torch.empty((8 * 193, 9, 128), device=device, dtype=torch.float8_e4m3fn)
+    send_s_tl = torch.empty((8 * 2, 9), device=device, dtype=torch.float32)
+    assert fp8_attn.try_tl_pack_ulysses_bf16_to_fp8_subblocks(
+        q_4d, k_4d, v_4d, starts, lens, send_q_tl, send_s_tl
+    )
+
+    # Prewarm hist_buf=None specialization outside stream capture, then capture & replay MUSAGraph
+    _ = route_topk_token_major_fused(
+        logits, 6, expert_bias=bias, route_norm=True, route_scale=4.9, hist_buf=None
+    )
+    torch.musa.synchronize()
+    g = torch.musa.MUSAGraph()
+    with torch.musa.graph(g):
+        w_g, id_g = route_topk_token_major_fused(
+            logits, 6, expert_bias=bias, route_norm=True, route_scale=4.9, hist_buf=None
+        )
+    logits.mul_(0.9)
+    g.replay()
+    torch.musa.synchronize()
+    w_e, id_e = route_topk_token_major_fused(
+        logits, 6, expert_bias=bias, route_norm=True, route_scale=4.9, hist_buf=None
+    )
+    assert torch.equal(id_g, id_e)
+    assert torch.equal(w_g, w_e)
+
+
 @pytest.mark.parametrize("splits", [(64, 64), (73, 55)])
 def test_real_musa_ep2_fp8_moe_dispatch_matches_bf16(tmp_path, splits: tuple[int, ...]):
     if not hasattr(torch, "musa") or not torch.musa.is_available() or torch.musa.device_count() < 2:

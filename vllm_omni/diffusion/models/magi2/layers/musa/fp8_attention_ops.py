@@ -26,6 +26,11 @@ from ...fp8_block128 import (
     empty_fp8_like_shape,
     quantize_activation_per_token_group128_torch,
 )
+from ...tilelang_kernels import (
+    try_tl_pack_ulysses_bf16_to_fp8_subblocks,
+    try_tl_permute_gate_fp8_quant_2d,
+    try_tl_qkv_norm_rope_ulysses_pack,
+)
 
 try:
     from magi_compiler.api import magi_register_custom_op as _magi_register_custom_op
@@ -738,6 +743,21 @@ def _qkv_norm_rope_ulysses_pack_impl(
             else permuted_modality_mapping.contiguous()
         )
         packed = torch.empty((world_size, tokens, fused_local, 128), dtype=out_dtype, device=qkv.device)
+        if try_tl_qkv_norm_rope_ulysses_pack(
+            qkv,
+            q_w,
+            k_w,
+            inv_p,
+            perm_m,
+            rope,
+            packed,
+            world_size=world_size,
+            hq_local=hq_local,
+            hkv_local=hkv_local,
+            num_modality=num_modality,
+            eps=float(eps),
+        ):
+            return packed
         block_t = 16
         _qkv_norm_rope_ulysses_pack_bf16_kernel[(triton.cdiv(tokens, block_t), world_size, fused_local)](
             qkv,
@@ -880,6 +900,17 @@ def _permute_gate_fp8_quant_2d(
         perm_c = permute_mapping if permute_mapping.is_contiguous() else permute_mapping.contiguous()
         out_q = empty_fp8_like_shape((tokens, width), device=attention.device)
         out_s = torch.empty((tokens, num_heads), dtype=torch.float32, device=attention.device)
+        if try_tl_permute_gate_fp8_quant_2d(
+            attention,
+            gates_2d,
+            perm_c,
+            out_q,
+            out_s,
+            world_size=world_size,
+            hq_local=hq_local,
+            head_shard_4d=head_shard_4d,
+        ):
+            return out_q, out_s
         rows_per_cta = 4
         _permute_gate_and_fp8_group128_quant_kernel[(triton.cdiv(tokens, rows_per_cta), num_heads)](
             attention,
@@ -1081,7 +1112,7 @@ def ulysses_fp8_sage_attention_with_sink(
     send_scales = torch.empty((world_size * num_sb_local, fused_local), dtype=torch.float32, device=q.device)
 
     if local_tokens > 0 and num_sb_local > 0:
-        _pack_ulysses_bf16_to_fp8_subblocks_kernel[(num_sb_local, world_size, fused_local)](
+        if not try_tl_pack_ulysses_bf16_to_fp8_subblocks(
             q_4d,
             k_4d,
             v_4d,
@@ -1089,22 +1120,31 @@ def ulysses_fp8_sage_attention_with_sink(
             plan.local_lens,
             send_fp8,
             send_scales,
-            local_tokens,
-            num_sb_local,
-            q_4d.stride(0),
-            q_4d.stride(1),
-            q_4d.stride(2),
-            k_4d.stride(0),
-            k_4d.stride(1),
-            k_4d.stride(2),
-            v_4d.stride(0),
-            v_4d.stride(1),
-            v_4d.stride(2),
-            HQ_LOCAL=hq_local,
-            HKV_LOCAL=hkv_local,
-            CHUNK_T=32,
-            num_warps=4,
-        )
+        ):
+            _pack_ulysses_bf16_to_fp8_subblocks_kernel[(num_sb_local, world_size, fused_local)](
+                q_4d,
+                k_4d,
+                v_4d,
+                plan.local_starts,
+                plan.local_lens,
+                send_fp8,
+                send_scales,
+                local_tokens,
+                num_sb_local,
+                q_4d.stride(0),
+                q_4d.stride(1),
+                q_4d.stride(2),
+                k_4d.stride(0),
+                k_4d.stride(1),
+                k_4d.stride(2),
+                v_4d.stride(0),
+                v_4d.stride(1),
+                v_4d.stride(2),
+                HQ_LOCAL=hq_local,
+                HKV_LOCAL=hkv_local,
+                CHUNK_T=32,
+                num_warps=4,
+            )
 
     recv_fp8 = empty_fp8_like_shape((total_tokens, fused_local, 128), device=q.device)
     dist.all_to_all_single(
