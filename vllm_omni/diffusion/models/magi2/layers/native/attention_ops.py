@@ -21,6 +21,8 @@ def correct_out_lse_with_sink(
     sink: torch.Tensor | None,
     *,
     sink_lse: torch.Tensor | None = None,
+    scale_in_fp32: bool = False,
+    return_lse: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Add zero-valued attention sinks to an already-computed softmax.
 
@@ -52,8 +54,17 @@ def correct_out_lse_with_sink(
         delta = torch.nan_to_num(
             delta, nan=-torch.inf, posinf=-torch.inf, neginf=-torch.inf, out=delta.new_empty(delta.shape)
         )
-    corrected = out * torch.exp(delta).unsqueeze(-1).to(out.dtype)
-    return corrected, new_lse.transpose(0, 1).contiguous()
+    scale = torch.exp(delta).unsqueeze(-1)
+    if scale_in_fp32:
+        if out.requires_grad or scale.requires_grad or torch.compiler.is_compiling():
+            corrected = (out.float() * scale).to(out.dtype)
+        else:
+            corrected = torch.empty_like(out)
+            torch.mul(out, scale, out=corrected)
+    else:
+        corrected = out * scale.to(out.dtype)
+    next_lse = new_lse.transpose(0, 1).contiguous() if return_lse else new_lse.transpose(0, 1)
+    return corrected, next_lse
 
 
 def _repeat_kv_heads(tensor: torch.Tensor, query_heads: int) -> torch.Tensor:

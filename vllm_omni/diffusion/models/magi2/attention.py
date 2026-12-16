@@ -13,6 +13,7 @@ import torch
 import torch.nn as nn
 
 from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
+from vllm_omni.platforms import current_omni_platform
 
 from .layers import varlen_attention_with_sink
 from .layers.native.attention_ops import _sink_lse
@@ -147,6 +148,7 @@ def ulysses_packed_attention_with_sink(
     group: Magi2ParallelGroup | None = None,
     sink_lse: torch.Tensor | None = None,
     head_shard_output: bool = False,
+    fp8_enabled: bool = False,
 ) -> torch.Tensor:
     """MAGI-2 attention with overlapping Ulysses CP/head exchange.
 
@@ -159,6 +161,43 @@ def ulysses_packed_attention_with_sink(
     group = group or get_magi2_ulysses_group()
     if isinstance(split_sizes, torch.Tensor):
         split_sizes = [int(v) for v in split_sizes.detach().cpu().tolist()]
+    if (
+        fp8_enabled
+        and current_omni_platform.is_musa()
+        and q.device.type == "musa"
+        and q.dtype in (torch.bfloat16, torch.float16)
+        and q.shape[-1] == 128
+    ):
+        from .layers.musa.fp8_attention_ops import (
+            is_musa_fp8_attention_enabled,
+            ulysses_fp8_sage_attention_with_sink,
+        )
+
+        total_q = sum(split_sizes) if group.world_size > 1 else q.shape[0]
+        total_k = sum(split_sizes) if group.world_size > 1 else k.shape[0]
+        bounds_q, bounds_k, max_q, _ = varlen.resolved(total_q, total_k)
+        if max_q >= 32 and is_musa_fp8_attention_enabled(
+            fp8_enabled=True,
+            softcap=softcap,
+            head_dim=q.shape[-1],
+            device=q.device,
+        ):
+            resolved_sink_lse = sink_lse
+            if resolved_sink_lse is None and sink is not None and sink.numel() > 0:
+                rank_s = _rank_sink(sink, group) if group.world_size > 1 else sink
+                resolved_sink_lse = _sink_lse(rank_s)
+            return ulysses_fp8_sage_attention_with_sink(
+                q,
+                k,
+                v,
+                cu_seqlens_q=bounds_q,
+                cu_seqlens_k=bounds_k,
+                split_sizes=split_sizes,
+                group=group,
+                sink_lse=resolved_sink_lse,
+                head_shard_output=head_shard_output,
+            )
+
     if group.world_size > 1:
         q, k, v = scatter_heads_gather_seqlen((q, k, v), split_sizes, group)
         if sink is not None:
@@ -174,11 +213,12 @@ def ulysses_packed_attention_with_sink(
 class Magi2PackedAttentionKernel(nn.Module):
     """Model kernel plugged into the shared diffusion Attention contract."""
 
-    def __init__(self, softcap: float, *, head_shard_output: bool = False) -> None:
+    def __init__(self, softcap: float, *, head_shard_output: bool = False, fp8_enabled: bool = False) -> None:
         super().__init__()
         self.softcap = softcap
         self._sink_lse_cache = _SinkLseCache()
         self.head_shard_output = head_shard_output
+        self.fp8_enabled = fp8_enabled
 
     def forward(
         self,
@@ -210,6 +250,7 @@ class Magi2PackedAttentionKernel(nn.Module):
             group=group,
             sink_lse=self._sink_lse_cache.get(sink, group),
             head_shard_output=self.head_shard_output,
+            fp8_enabled=self.fp8_enabled,
         )
 
 
